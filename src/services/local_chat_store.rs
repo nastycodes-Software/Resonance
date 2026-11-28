@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -21,21 +21,21 @@ use crate::{
     services::relay::RelayEnvelope,
 };
 
-mod data;
 mod attachments;
+mod data;
 mod messages;
 mod persistence;
 mod synchronization;
 
+#[cfg(test)]
+use crate::services::relay::RelayDelivery;
+use data::ChatData;
 pub use data::{
     ContactIdentity, DeviceIdentity, HistoryAttachment, HistoryImportResult, HistorySnapshot,
     IdentityTrustStatus, MlsWelcomeRecord, PendingGroupMembershipChange, PendingInboundRelay,
 };
-use data::ChatData;
-use persistence::{decrypt_history, derive_storage_key, encrypt_history};
 pub(crate) use persistence::FILE_MAGIC;
-#[cfg(test)]
-use crate::services::relay::RelayDelivery;
+use persistence::{decrypt_history, derive_storage_key, encrypt_history};
 
 const MAX_ATTACHMENT_CIPHERTEXT_BYTES: usize = crate::services::attachment::MAX_ATTACHMENT_BYTES;
 const MAX_ATTACHMENT_CHUNK_BYTES: usize = 256 * 1024;
@@ -118,6 +118,7 @@ pub struct LocalChatStore {
     encryption_key: Option<Arc<Zeroizing<[u8; 32]>>>,
     attachment_serving_progress: Arc<Mutex<HashMap<(String, String), AttachmentServingProgress>>>,
     write_lock: Arc<Mutex<()>>,
+    mls_bootstrap_lock: Arc<Mutex<()>>,
     deleted: Arc<AtomicBool>,
 }
 
@@ -179,6 +180,7 @@ impl LocalChatStore {
             encryption_key: Some(encryption_key),
             attachment_serving_progress: Arc::new(Mutex::new(HashMap::new())),
             write_lock: Arc::new(Mutex::new(())),
+            mls_bootstrap_lock: Arc::new(Mutex::new(())),
             deleted: Arc::new(AtomicBool::new(false)),
         };
         if migrate_legacy {
@@ -203,8 +205,15 @@ impl LocalChatStore {
             encryption_key: None,
             attachment_serving_progress: Arc::new(Mutex::new(HashMap::new())),
             write_lock: Arc::new(Mutex::new(())),
+            mls_bootstrap_lock: Arc::new(Mutex::new(())),
             deleted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn lock_mls_bootstrap(&self) -> Result<MutexGuard<'_, ()>, String> {
+        self.mls_bootstrap_lock
+            .lock()
+            .map_err(|_| "MLS conversation setup is unavailable.".to_string())
     }
 
     /// Prevents this store and any clones from writing data after a purge.
@@ -277,9 +286,6 @@ impl LocalChatStore {
         message.queue_sequence = Some(queue_sequence);
         self.persist(&data)
     }
-
-
-
 
     fn persist(&self, data: &ChatData) -> Result<(), String> {
         let _write_guard = self
@@ -390,4 +396,3 @@ pub fn new_id() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests;
-

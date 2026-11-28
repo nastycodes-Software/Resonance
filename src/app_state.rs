@@ -1579,6 +1579,17 @@ impl AppState {
         let Some(transport) = self.peer_transport.clone() else {
             return;
         };
+        let bootstrap_context = self.api_session().ok().and_then(|(api, token)| {
+            let identity = self.identity.as_ref()?;
+            let store = self.local_chat.clone()?;
+            Some((
+                api,
+                token,
+                identity.user.id.clone(),
+                Zeroizing::new(identity.private_key().to_vec()),
+                store,
+            ))
+        });
         let friends = self
             .friends
             .iter()
@@ -1601,11 +1612,32 @@ impl AppState {
                 .insert(friend.id.clone());
             let peer_id = friend.id.clone();
             let transport = transport.clone();
+            let bootstrap_context = bootstrap_context.clone();
             cx.spawn(async move |this, cx| {
-                let result = cx
+                let result: Result<Result<bool, String>, String> = cx
                     .background_spawn(async move {
                         std::thread::spawn(move || {
-                            transport.automatically_verify_identity(&friend)
+                            transport.automatically_verify_identity(&friend)?;
+                            let bootstrap = if let Some((
+                                api,
+                                token,
+                                account_id,
+                                private_key,
+                                store,
+                            )) = bootstrap_context
+                            {
+                                initialize_direct_mls_after_verification(
+                                    &api,
+                                    &token,
+                                    &store,
+                                    &account_id,
+                                    private_key.as_slice(),
+                                    &friend,
+                                )
+                            } else {
+                                Ok(false)
+                            };
+                            Ok(bootstrap)
                         })
                         .join()
                         .unwrap_or_else(|_| {
@@ -1619,8 +1651,20 @@ impl AppState {
                         .automatic_identity_verifications_in_progress
                         .remove(&peer_id);
                     match result {
-                        Ok(()) => state.set_toast(
+                        Ok(Ok(true)) => state.set_toast(
+                            Some(
+                                "Identity verification and secure chat setup completed.".into(),
+                            ),
+                            cx,
+                        ),
+                        Ok(Ok(false)) => state.set_toast(
                             Some("Identity verification completed automatically.".into()),
+                            cx,
+                        ),
+                        Ok(Err(error)) => state.set_toast(
+                            Some(format!(
+                                "Identity verification completed, but secure chat setup failed: {error}"
+                            )),
                             cx,
                         ),
                         Err(error) => state.set_toast(
