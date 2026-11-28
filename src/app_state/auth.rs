@@ -522,6 +522,9 @@ impl AppState {
         self.current_device_id = None;
         self.friends.clear();
         self.incoming_identity_verification_requests.clear();
+        self.pending_automatic_identity_verifications.clear();
+        self.automatic_identity_verifications_in_progress.clear();
+        self.friend_list_initialized = false;
         self.conversations.clear();
         self.messages.clear();
         self.selected_conversation = None;

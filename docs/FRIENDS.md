@@ -38,7 +38,9 @@ Your accepted friends and presence refresh automatically while you are signed in
 
 ## Verify a contact's identity
 
-Open **Identity** on a friend card to view that contact's verification status and manage verification. If the contact is not verified, send a live verification request; the other person must be signed in and accept it while online. Requests are sent directly and are not queued. Once verified, the modal shows the status and lets you revoke verification; it does not offer another verification request. On acceptance, both devices verify the account key authenticated by the live peer connection. Trust is saved in encrypted local chat storage and does not sync through the account API.
+After a friend request is accepted, Resonance automatically verifies both account identities when both people are online and a direct peer connection can be established. If automatic delivery fails, the app reports the error; the new friendship remains usable. You can also open **Identity** on a friend card to manage verification. Manual live verification requests still require the other person to accept while online. Requests are sent directly and are not queued. Once verified, the modal shows the status and lets you revoke verification; it does not offer another verification request. Both devices verify the account key authenticated by the live peer connection. Trust is saved in encrypted local chat storage and does not sync through the account API.
+
+An online indicator means the friend recently published a peer endpoint; it does not guarantee that network or firewall rules allow a direct connection. A configured libp2p relay is required when peers cannot reach each other directly.
 
 A verified key change is marked and blocks messaging, attachments, and calls until the friend accepts a new live verification request. Group membership also shows identity status. MLS credentials are signed by the account identity; a changed credential for an existing group member is accepted only when that member's account identity is verified, and the change is shown in group membership.
 

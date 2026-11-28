@@ -439,6 +439,9 @@ pub struct AppState {
     pub identity_verification_input: String,
     pub verifying_friend_id: Option<String>,
     pub incoming_identity_verification_requests: Vec<PendingIdentityVerification>,
+    pending_automatic_identity_verifications: HashSet<String>,
+    automatic_identity_verifications_in_progress: HashSet<String>,
+    friend_list_initialized: bool,
     pub message_input: Entity<TextBox>,
     message_body_editors: RefCell<HashMap<String, Entity<TextBox>>>,
     pub editing_message_id: Option<String>,
@@ -609,6 +612,9 @@ impl AppState {
             identity_verification_input: String::new(),
             verifying_friend_id: None,
             incoming_identity_verification_requests: Vec::new(),
+            pending_automatic_identity_verifications: HashSet::new(),
+            automatic_identity_verifications_in_progress: HashSet::new(),
+            friend_list_initialized: false,
             message_input,
             message_body_editors: RefCell::new(HashMap::new()),
             editing_message_id: None,
@@ -1565,6 +1571,66 @@ impl AppState {
         cx.notify();
     }
 
+    fn start_pending_automatic_identity_verifications(&mut self, cx: &mut Context<Self>) {
+        let Some(transport) = self.peer_transport.clone() else {
+            return;
+        };
+        let friends = self
+            .friends
+            .iter()
+            .filter(|friend| {
+                friend.endpoint.is_some()
+                    && self
+                        .pending_automatic_identity_verifications
+                        .contains(&friend.id)
+                    && !self
+                        .automatic_identity_verifications_in_progress
+                        .contains(&friend.id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+
+        for friend in friends {
+            self.pending_automatic_identity_verifications
+                .remove(&friend.id);
+            self.automatic_identity_verifications_in_progress
+                .insert(friend.id.clone());
+            let peer_id = friend.id.clone();
+            let transport = transport.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move {
+                        std::thread::spawn(move || {
+                            transport.automatically_verify_identity(&friend)
+                        })
+                        .join()
+                        .unwrap_or_else(|_| {
+                            Err("The automatic identity verification worker stopped unexpectedly."
+                                .into())
+                        })
+                    })
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    state
+                        .automatic_identity_verifications_in_progress
+                        .remove(&peer_id);
+                    match result {
+                        Ok(()) => state.set_toast(
+                            Some("Identity verification completed automatically.".into()),
+                            cx,
+                        ),
+                        Err(error) => state.set_toast(
+                            Some(format!("Automatic identity verification failed: {error}")),
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
     pub fn request_contact_identity_verification(&mut self, peer_id: &str, cx: &mut Context<Self>) {
         let Some(friend) = self.friend(peer_id).cloned() else {
             self.set_toast(
@@ -1913,6 +1979,12 @@ impl AppState {
                         }
                         let mut state_changed = false;
                         if let Some(friends) = report.friends {
+                            if state.friend_list_initialized {
+                                state
+                                    .pending_automatic_identity_verifications
+                                    .extend(report.new_friends.iter().map(|friend| friend.id.clone()));
+                            }
+                            state.friend_list_initialized = true;
                             if !report.new_friends.is_empty() {
                                 state.set_toast(
                                     Some(format!(
@@ -2043,6 +2115,7 @@ impl AppState {
                 if !keep_polling {
                     break;
                 }
+                let mut peer_configuration_succeeded = true;
                 if let Some((transport, identity, friends, store)) = peer_configuration {
                     let result = cx
                         .background_spawn(async move {
@@ -2056,8 +2129,14 @@ impl AppState {
                         })
                         .await;
                     if let Err(error) = result {
+                        peer_configuration_succeeded = false;
                         let _ = this.update(cx, |state, cx| state.set_toast(Some(error), cx));
                     }
+                }
+                if peer_configuration_succeeded {
+                    let _ = this.update(cx, |state, cx| {
+                        state.start_pending_automatic_identity_verifications(cx)
+                    });
                 }
             }
         }));
@@ -2177,27 +2256,33 @@ impl AppState {
                 match friends {
                     Ok(friends) => {
                         state.friends = friends;
+                        let friend_list_was_initialized = state.friend_list_initialized;
                         if let Some(store) = &state.local_chat {
                             match store.sync_friends(&state.friends) {
-                                Ok(new_friends)
-                                    if notify_new_friends && !new_friends.is_empty() =>
-                                {
-                                    state.set_toast(
-                                        Some(format!(
-                                            "New friend(s): {}.",
-                                            new_friends
-                                                .iter()
-                                                .map(|friend| friend.name.as_str())
-                                                .collect::<Vec<_>>()
-                                                .join(", ")
-                                        )),
-                                        cx,
-                                    );
+                                Ok(new_friends) => {
+                                    if friend_list_was_initialized {
+                                        state
+                                            .pending_automatic_identity_verifications
+                                            .extend(new_friends.iter().map(|friend| friend.id.clone()));
+                                    }
+                                    if notify_new_friends && !new_friends.is_empty() {
+                                        state.set_toast(
+                                            Some(format!(
+                                                "New friend(s): {}.",
+                                                new_friends
+                                                    .iter()
+                                                    .map(|friend| friend.name.as_str())
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            )),
+                                            cx,
+                                        );
+                                    }
                                 }
-                                Ok(_) => {}
                                 Err(error) => state.set_toast(Some(error), cx),
                             }
                         }
+                        state.friend_list_initialized = true;
                         let configured = match (
                             &state.peer_transport,
                             &state.identity,
@@ -2210,6 +2295,8 @@ impl AppState {
                         };
                         if let Err(error) = configured {
                             state.set_toast(Some(error), cx);
+                        } else {
+                            state.start_pending_automatic_identity_verifications(cx);
                         }
                     }
                     Err(error) => state.set_toast(Some(error.message), cx),
@@ -2302,6 +2389,8 @@ impl AppState {
                 Ok(()) => {
                     self.incoming_friend_requests
                         .retain(|request| request.id != peer_id);
+                    self.pending_automatic_identity_verifications
+                        .insert(peer_id.to_string());
                     self.set_toast(Some("Friend request accepted.".into()), cx);
                     self.load_remote_data(false, cx);
                 }

@@ -48,6 +48,7 @@ struct IdentityVerificationRequest {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum IdentityVerificationAction {
     Request,
+    AutomaticRequest,
     Accept,
     Reject,
 }
@@ -192,13 +193,22 @@ impl P2pTransport {
                     Ok(runtime) => runtime.block_on(async move {
                         let setup = (|| {
                             let mut swarm = build_swarm(keypair, port)?;
-                            let listen_address: Multiaddr =
+                            let ipv4_listen_address: Multiaddr =
                                 format!("/ip4/0.0.0.0/udp/{port}/quic-v1").parse().map_err(
                                     |error| format!("Invalid QUIC listen address: {error}"),
                                 )?;
-                            swarm.listen_on(listen_address).map_err(|error| {
+                            swarm.listen_on(ipv4_listen_address).map_err(|error| {
                                 format!("Could not listen for libp2p QUIC peers: {error:?}")
                             })?;
+                            let ipv6_listen_address: Multiaddr =
+                                format!("/ip6/::/udp/{port}/quic-v1")
+                                    .parse()
+                                    .map_err(|error| {
+                                        format!("Invalid IPv6 QUIC listen address: {error}")
+                                    })?;
+                            if let Err(error) = swarm.listen_on(ipv6_listen_address) {
+                                eprintln!("Could not listen for libp2p IPv6 QUIC peers: {error:?}");
+                            }
                             Ok::<_, String>(swarm)
                         })();
                         match setup {
@@ -322,6 +332,15 @@ impl P2pTransport {
     pub(crate) fn request_identity_verification(&self, peer: &User) -> Result<String, String> {
         self.send_identity_verification_action(peer, new_id()?, IdentityVerificationAction::Request)
             .map(|request_id| request_id)
+    }
+
+    pub(crate) fn automatically_verify_identity(&self, peer: &User) -> Result<(), String> {
+        self.send_identity_verification_action(
+            peer,
+            new_id()?,
+            IdentityVerificationAction::AutomaticRequest,
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn respond_to_identity_verification(
@@ -543,16 +562,21 @@ async fn run_swarm(
                     }
                     let key = (peer_id, request_id.clone());
                     match action {
-                        IdentityVerificationAction::Request => {
+                        IdentityVerificationAction::Request
+                        | IdentityVerificationAction::AutomaticRequest => {
                             if pending_outgoing_verifications.len() >= MAX_PENDING_REQUESTS {
                                 let _ = result.send(Err("Too many identity verification requests are pending.".into()));
                                 continue;
                             }
-                            if pending_outgoing_verifications.contains_key(&key) {
+                            if action == IdentityVerificationAction::Request
+                                && pending_outgoing_verifications.contains_key(&key)
+                            {
                                 let _ = result.send(Err("A verification request is already pending for this friend.".into()));
                                 continue;
                             }
-                            pending_outgoing_verifications.insert(key.clone(), peer.clone());
+                            if action == IdentityVerificationAction::Request {
+                                pending_outgoing_verifications.insert(key.clone(), peer.clone());
+                            }
                         }
                         IdentityVerificationAction::Accept | IdentityVerificationAction::Reject => {
                             if !pending_incoming_verifications.contains_key(&key) {
@@ -714,16 +738,27 @@ async fn run_swarm(
                         }
                     },
                     request_response::Event::OutboundFailure { request_id, error, .. } => {
-                        if let Some((result, _, verification_id, action, peer_id)) =
+                        if let Some((result, friend, verification_id, action, peer_id)) =
                             pending_verification_commands.remove(&request_id)
                         {
                             if action == IdentityVerificationAction::Request {
                                 pending_outgoing_verifications
                                     .remove(&(peer_id, verification_id));
                             }
-                            let _ = result.send(Err(format!(
-                                "Identity verification delivery failed: {error}"
-                            )));
+                            let message = match error {
+                                request_response::OutboundFailure::DialFailure
+                                    if relay_addresses.is_empty() =>
+                                {
+                                    format!(
+                                        "Identity verification delivery failed: could not reach @{} directly. Check that they are online and reachable; a configured RESONANCE_RELAY_ADDRESSES relay is needed if NAT or firewall rules block direct P2P.",
+                                        friend.username
+                                    )
+                                }
+                                error => {
+                                    format!("Identity verification delivery failed: {error}")
+                                }
+                            };
+                            let _ = result.send(Err(message));
                         }
                     }
                     request_response::Event::InboundFailure { peer, error, .. } => {
@@ -934,6 +969,9 @@ fn receive_identity_verification(
                 }
                 Ok(())
             }
+            IdentityVerificationAction::AutomaticRequest => context
+                .store
+                .verify_contact_identity_after_live_acceptance(friend),
             IdentityVerificationAction::Accept => {
                 if !pending_outgoing_verifications.contains_key(&key) {
                     return Err("This identity verification request is no longer pending.".into());
@@ -988,6 +1026,9 @@ fn complete_identity_verification_response(
 
     match action {
         IdentityVerificationAction::Request => Ok(()),
+        IdentityVerificationAction::AutomaticRequest => context
+            .store
+            .verify_contact_identity_after_live_acceptance(friend),
         IdentityVerificationAction::Accept => {
             let mut requests = identity_verification_requests
                 .lock()
@@ -1359,6 +1400,89 @@ mod tests {
     }
 
     #[test]
+    fn automatic_live_verification_trusts_both_authenticated_keys() {
+        let (alice, _) = IdentityService::new()
+            .create(
+                "automatic-verify-alice",
+                "Alice",
+                "a sufficiently long password",
+            )
+            .unwrap();
+        let (bob, _) = IdentityService::new()
+            .create(
+                "automatic-verify-bob",
+                "Bob",
+                "a sufficiently long password",
+            )
+            .unwrap();
+        let alice_store = LocalChatStore::in_memory();
+        let bob_store = LocalChatStore::in_memory();
+        alice_store
+            .sync_friends(std::slice::from_ref(&bob.user))
+            .unwrap();
+        bob_store
+            .sync_friends(std::slice::from_ref(&alice.user))
+            .unwrap();
+        let alice_context = PeerContext {
+            account_id: alice.user.id.clone(),
+            display_name: alice.user.name.clone(),
+            private_key: Arc::new(Zeroizing::new(alice.private_key().to_vec())),
+            friends: HashMap::from([(bob.user.id.clone(), bob.user.clone())]),
+            store: alice_store.clone(),
+        };
+        let bob_context = PeerContext {
+            account_id: bob.user.id.clone(),
+            display_name: bob.user.name.clone(),
+            private_key: Arc::new(Zeroizing::new(bob.private_key().to_vec())),
+            friends: HashMap::from([(alice.user.id.clone(), alice.user.clone())]),
+            store: bob_store.clone(),
+        };
+        let alice_peer_id = peer_id_for_user(&alice.user).unwrap();
+        let bob_peer_id = peer_id_for_user(&bob.user).unwrap();
+        let bob_peers = HashMap::from([(alice_peer_id, alice.user.clone())]);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let request_id = "automatic-live-verification".to_string();
+
+        let received = receive_identity_verification(
+            &bob_context,
+            &bob_peers,
+            alice_peer_id,
+            IdentityVerificationRequest {
+                request_id: request_id.clone(),
+                action: IdentityVerificationAction::AutomaticRequest,
+            },
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &requests,
+        );
+        assert!(received.accepted);
+        assert_eq!(
+            bob_store.contact_identity(&alice.user).unwrap().status,
+            crate::services::local_chat_store::IdentityTrustStatus::Verified
+        );
+
+        complete_identity_verification_response(
+            &alice_context,
+            &bob.user,
+            &request_id,
+            IdentityVerificationAction::AutomaticRequest,
+            bob_peer_id,
+            MessageResponse {
+                accepted: true,
+                error: None,
+            },
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &requests,
+        )
+        .unwrap();
+        assert_eq!(
+            alice_store.contact_identity(&bob.user).unwrap().status,
+            crate::services::local_chat_store::IdentityTrustStatus::Verified
+        );
+    }
+
+    #[test]
     fn rejected_live_verification_does_not_trust_either_contact() {
         let (alice, _) = IdentityService::new()
             .create("live-reject-alice", "Alice", "a sufficiently long password")
@@ -1470,6 +1594,10 @@ mod tests {
             direct_address("192.0.2.1:47831").unwrap().to_string(),
             "/ip4/192.0.2.1/udp/47831/quic-v1"
         );
+        assert_eq!(
+            direct_address("[2001:db8::1]:47831").unwrap().to_string(),
+            "/ip6/2001:db8::1/udp/47831/quic-v1"
+        );
         assert!(direct_address("not-an-endpoint").is_err());
     }
 
@@ -1498,6 +1626,73 @@ mod tests {
         transport.configure(&context).unwrap();
         transport.configure(&context).unwrap();
         transport.clear();
+    }
+
+    #[test]
+    fn identity_verification_connects_over_ipv6_quic() {
+        let (alice, _) = IdentityService::new()
+            .create("p2p-ipv6-alice", "Alice", "a sufficiently long password")
+            .unwrap();
+        let (bob, _) = IdentityService::new()
+            .create("p2p-ipv6-bob", "Bob", "a sufficiently long password")
+            .unwrap();
+        let alice_port = std::net::UdpSocket::bind(("0.0.0.0", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let bob_port = std::net::UdpSocket::bind(("0.0.0.0", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut alice_friend = bob.user.clone();
+        alice_friend.endpoint = Some(format!("[::1]:{bob_port}"));
+        let mut bob_friend = alice.user.clone();
+        bob_friend.endpoint = Some(format!("[::1]:{alice_port}"));
+        let alice_store = LocalChatStore::in_memory();
+        let bob_store = LocalChatStore::in_memory();
+        alice_store
+            .sync_friends(std::slice::from_ref(&alice_friend))
+            .unwrap();
+        bob_store
+            .sync_friends(std::slice::from_ref(&bob_friend))
+            .unwrap();
+        let alice_context = PeerContext {
+            account_id: alice.user.id.clone(),
+            display_name: alice.user.name.clone(),
+            private_key: Arc::new(Zeroizing::new(alice.private_key().to_vec())),
+            friends: HashMap::from([(alice_friend.id.clone(), alice_friend.clone())]),
+            store: alice_store.clone(),
+        };
+        let bob_context = PeerContext {
+            account_id: bob.user.id.clone(),
+            display_name: bob.user.name.clone(),
+            private_key: Arc::new(Zeroizing::new(bob.private_key().to_vec())),
+            friends: HashMap::from([(bob_friend.id.clone(), bob_friend)]),
+            store: bob_store.clone(),
+        };
+        let alice_transport = P2pTransport::new(alice_port);
+        let bob_transport = P2pTransport::new(bob_port);
+        alice_transport.configure(&alice_context).unwrap();
+        bob_transport.configure(&bob_context).unwrap();
+
+        let transport = alice_transport.clone();
+        std::thread::spawn(move || transport.automatically_verify_identity(&alice_friend))
+            .join()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            alice_store.contact_identity(&bob.user).unwrap().status,
+            crate::services::local_chat_store::IdentityTrustStatus::Verified
+        );
+        assert_eq!(
+            bob_store.contact_identity(&alice.user).unwrap().status,
+            crate::services::local_chat_store::IdentityTrustStatus::Verified
+        );
+        alice_transport.clear();
+        bob_transport.clear();
     }
 
     #[test]
