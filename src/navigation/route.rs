@@ -13,15 +13,17 @@ pub enum SettingsPage {
     Devices,
     General,
     Appearance,
+    Data,
     About,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Account,
         Self::Devices,
         Self::General,
         Self::Appearance,
+        Self::Data,
         Self::About,
     ];
 
@@ -31,6 +33,7 @@ impl SettingsPage {
             Self::Devices => "Devices",
             Self::General => "General",
             Self::Appearance => "Appearance",
+            Self::Data => "Data & privacy",
             Self::About => "About",
         }
     }

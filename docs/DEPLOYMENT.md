@@ -106,6 +106,8 @@ The workflow builds the Windows installer.
 
 The workflow builds the installer and attaches it to the selected GitHub release. For local build prerequisites, see [Local Development](DEVELOPMENT.md).
 
+The uninstaller prompts for the local data categories to delete (chat history, cached attachments, and the saved sign-in password). Chat history includes this installation's enrollment keys; deleting them can require approval from another trusted device at the next sign-in. Silent uninstalls keep all personal data. The app also exposes the same selective deletion under **Settings > Data & privacy**. If Windows cannot remove a selected category, the uninstaller displays a warning; the account and data on other devices are never deleted by this local cleanup.
+
 ## Security and distribution
 
 The Windows installer is currently unsigned. Windows Authenticode signing requires a publisher certificate before broad distribution. Until then, distribute installers only from trusted sources.

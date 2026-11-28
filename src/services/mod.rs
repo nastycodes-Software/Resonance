@@ -5,6 +5,7 @@ pub mod device_enrollment;
 pub mod identity;
 pub mod identity_verification;
 pub mod local_chat_store;
+pub mod local_data;
 pub mod mls;
 pub mod p2p_transport;
 pub mod peer_transport;

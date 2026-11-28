@@ -3,7 +3,10 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -226,6 +229,8 @@ pub struct LocalChatStore {
     account_id: Option<String>,
     encryption_key: Option<Arc<Zeroizing<[u8; 32]>>>,
     attachment_serving_progress: Arc<Mutex<HashMap<(String, String), AttachmentServingProgress>>>,
+    write_lock: Arc<Mutex<()>>,
+    deleted: Arc<AtomicBool>,
 }
 
 struct AttachmentServingProgress {
@@ -236,13 +241,7 @@ struct AttachmentServingProgress {
 
 impl LocalChatStore {
     pub fn open(account_id: &str, identity_key: &[u8]) -> Result<Self, String> {
-        let root = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("HOME"))
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .ok_or_else(|| {
-                "Could not locate a per-user data directory for local messages.".to_string()
-            })?;
-        let directory = PathBuf::from(root).join("Resonance").join("chats");
+        let directory = crate::services::local_data::chats_directory()?;
         Self::load(
             directory.join(format!("{account_id}.json")),
             account_id,
@@ -289,6 +288,8 @@ impl LocalChatStore {
             account_id: Some(account_id.to_string()),
             encryption_key: Some(encryption_key),
             attachment_serving_progress: Arc::new(Mutex::new(HashMap::new())),
+            write_lock: Arc::new(Mutex::new(())),
+            deleted: Arc::new(AtomicBool::new(false)),
         };
         if migrate_legacy {
             let data = store
@@ -311,6 +312,33 @@ impl LocalChatStore {
             account_id: None,
             encryption_key: None,
             attachment_serving_progress: Arc::new(Mutex::new(HashMap::new())),
+            write_lock: Arc::new(Mutex::new(())),
+            deleted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Prevents this store and any clones from writing data after a purge.
+    pub fn mark_data_deleted(&self) {
+        self.deleted.store(true, Ordering::SeqCst);
+        {
+            let _write_guard = self
+                .write_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if let Ok(mut data) = self.data.lock() {
+            *data = ChatData::default();
+        }
+        if let Ok(mut progress) = self.attachment_serving_progress.lock() {
+            progress.clear();
+        }
+    }
+
+    fn ensure_not_deleted(&self) -> Result<(), String> {
+        if self.deleted.load(Ordering::SeqCst) {
+            Err("Local chat data has been deleted.".into())
+        } else {
+            Ok(())
         }
     }
 
@@ -1250,6 +1278,11 @@ impl LocalChatStore {
     }
 
     pub fn save_attachment_ciphertext(&self, id: &str, ciphertext: &[u8]) -> Result<(), String> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "Local chat storage is unavailable.".to_string())?;
+        self.ensure_not_deleted()?;
         if !crate::services::attachment::valid_id(id)
             || ciphertext.len() < 16
             || ciphertext.len() > MAX_ATTACHMENT_CIPHERTEXT_BYTES
@@ -1432,6 +1465,11 @@ impl LocalChatStore {
         total_size: u64,
         chunk: &[u8],
     ) -> Result<(), String> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "Local chat storage is unavailable.".to_string())?;
+        self.ensure_not_deleted()?;
         if !crate::services::attachment::valid_id(id)
             || total_size < 16
             || total_size > MAX_ATTACHMENT_CIPHERTEXT_BYTES as u64
@@ -1478,6 +1516,11 @@ impl LocalChatStore {
         &self,
         metadata: &crate::services::attachment::AttachmentMetadata,
     ) -> Result<(), String> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "Local chat storage is unavailable.".to_string())?;
+        self.ensure_not_deleted()?;
         crate::services::attachment::validate_metadata(metadata)?;
         let expected_size = metadata.size as u64 + 16;
         let id = &metadata.attachment_id;
@@ -2285,6 +2328,11 @@ impl LocalChatStore {
     }
 
     fn persist(&self, data: &ChatData) -> Result<(), String> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "Local chat storage is unavailable.".to_string())?;
+        self.ensure_not_deleted()?;
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
@@ -3646,6 +3694,20 @@ mod tests {
         assert_eq!(messages[0].delivery_state, "relayed");
         assert_eq!(messages[0].last_queued_at, queued_at);
         drop(restored);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn deleted_local_data_cannot_be_written_back() {
+        let directory =
+            std::env::temp_dir().join(format!("resonance-delete-test-{}", new_id().unwrap()));
+        let path = directory.join("local.json");
+        let store = LocalChatStore::open_at(path, b"delete identity key").unwrap();
+        store.save_mls_storage_snapshot(vec![1, 2, 3]).unwrap();
+        store.mark_data_deleted();
+
+        assert!(store.messages().unwrap().is_empty());
+        assert!(store.save_mls_storage_snapshot(vec![4, 5, 6]).is_err());
         fs::remove_dir_all(directory).unwrap();
     }
 

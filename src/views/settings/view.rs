@@ -21,6 +21,7 @@ pub fn render(state: &AppState, window: &Window, cx: &mut Context<AppState>) -> 
                     SettingsPage::Devices => IconName::Devices,
                     SettingsPage::General => IconName::Settings,
                     SettingsPage::Appearance => IconName::Eye,
+                    SettingsPage::Data => IconName::Trash,
                     SettingsPage::About => IconName::Info,
                 },
                 page.label(),
@@ -37,6 +38,7 @@ pub fn render(state: &AppState, window: &Window, cx: &mut Context<AppState>) -> 
         SettingsPage::Devices => super::devices::render(state, window, cx).into_any_element(),
         SettingsPage::General => super::general::render(state, cx).into_any_element(),
         SettingsPage::Appearance => super::appearance::render().into_any_element(),
+        SettingsPage::Data => super::data::render(state, cx).into_any_element(),
         SettingsPage::About => super::about::render().into_any_element(),
     };
     let (page_title, page_description) = match current {
@@ -47,6 +49,10 @@ pub fn render(state: &AppState, window: &Window, cx: &mut Context<AppState>) -> 
         ),
         SettingsPage::General => ("General", "Configure account-level preferences."),
         SettingsPage::Appearance => ("Appearance", "Review the application display theme."),
+        SettingsPage::Data => (
+            "Data & privacy",
+            "Review and permanently delete data stored on this device.",
+        ),
         SettingsPage::About => ("About", "Product information and version details."),
     };
     let page = div()
