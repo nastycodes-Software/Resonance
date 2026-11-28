@@ -480,6 +480,8 @@ pub struct AppState {
     local_chat: Option<LocalChatStore>,
     peer_transport: Option<PeerTransport>,
     incoming_poll_task: Option<Task<()>>,
+    incoming_peer_message_task: Option<Task<()>>,
+    peer_message_revision: u64,
     pending_message_input_value: Option<String>,
     voice_recorder: Option<VoiceRecorder>,
     voice_recording_conversation: Option<String>,
@@ -653,6 +655,8 @@ impl AppState {
             local_chat: None,
             peer_transport,
             incoming_poll_task: None,
+            incoming_peer_message_task: None,
+            peer_message_revision: 0,
             pending_message_input_value: None,
             voice_recorder: None,
             voice_recording_conversation: None,
@@ -1867,9 +1871,13 @@ impl AppState {
     }
 
     fn start_incoming_message_poll(&mut self, cx: &mut Context<Self>) {
+        self.start_incoming_peer_message_listener(cx);
         self.incoming_poll_task = Some(cx.spawn(async move |this, cx| {
             let mut poll_interval = Duration::from_secs(5);
             let mut service_unavailable = false;
+            let mut first_poll = true;
+            let mut next_profile_refresh = Instant::now();
+            let mut next_maintenance = Instant::now();
             loop {
                 let config = this
                     .update(cx, |state, _| {
@@ -1893,6 +1901,7 @@ impl AppState {
                             },
                             state.navigation.route == Route::Messages,
                             state.active_voice_call.is_some() || state.incoming_voice_call.is_some(),
+                            state.peer_message_revision,
                         ))
                     })
                     .ok()
@@ -1909,20 +1918,41 @@ impl AppState {
                     read_conversation_id,
                     messages_view_active,
                     voice_call_active,
+                    peer_message_revision,
                 )) = config
                 else {
                     break;
                 };
+                let now = Instant::now();
+                let poll_profile = (first_poll || now >= next_profile_refresh) && !voice_call_active;
+                let run_maintenance =
+                    (first_poll || now >= next_maintenance) && !voice_call_active;
+                if poll_profile {
+                    next_profile_refresh = now + Duration::from_secs(10);
+                }
+                if run_maintenance {
+                    next_maintenance = now + Duration::from_secs(15);
+                }
                 let poll_delay = if voice_call_active && !service_unavailable {
                     Duration::from_secs(1)
                 } else if messages_view_active && !service_unavailable {
-                    Duration::from_secs(2)
-                } else {
+                    Duration::from_secs(1)
+                } else if service_unavailable {
                     poll_interval
+                } else {
+                    Duration::from_secs(2)
                 };
+                let poll_delay = if first_poll {
+                    first_poll = false;
+                    Duration::ZERO
+                } else {
+                    poll_delay
+                };
+                if !poll_delay.is_zero() {
+                    cx.background_executor().timer(poll_delay).await;
+                }
                 let report = cx
                     .background_spawn(async move {
-                        std::thread::sleep(poll_delay);
                         let fallback_store = store.clone();
                         match std::thread::spawn(move || {
                             poll_account(
@@ -1935,6 +1965,8 @@ impl AppState {
                                 peer_transport,
                                 port,
                                 read_conversation_id,
+                                poll_profile,
+                                run_maintenance,
                             )
                         })
                         .join()
@@ -2069,7 +2101,34 @@ impl AppState {
                             }
                         }
                         match (report.messages, report.conversations) {
-                            (Ok(messages), Ok(conversations)) => {
+                            (Ok(mut messages), Ok(mut conversations)) => {
+                                if state.peer_message_revision != peer_message_revision {
+                                    let mut changed_conversations = HashSet::new();
+                                    for current_message in &state.messages {
+                                        if !messages
+                                            .iter()
+                                            .any(|message| message.id == current_message.id)
+                                        {
+                                            changed_conversations.insert(
+                                                current_message.conversation_id.clone(),
+                                            );
+                                            messages.push(current_message.clone());
+                                        }
+                                    }
+                                    for conversation_id in changed_conversations {
+                                        if let Some(current) = state.conversations.iter().find(
+                                            |conversation| conversation.id == conversation_id,
+                                        ) {
+                                            if let Some(stale) = conversations.iter_mut().find(
+                                                |conversation| conversation.id == conversation_id,
+                                            ) {
+                                                *stale = current.clone();
+                                            } else {
+                                                conversations.push(current.clone());
+                                            }
+                                        }
+                                    }
+                                }
                                 let has_new_selected_message = state
                                     .selected_conversation
                                     .as_deref()
@@ -2137,6 +2196,70 @@ impl AppState {
                     let _ = this.update(cx, |state, cx| {
                         state.start_pending_automatic_identity_verifications(cx)
                     });
+                }
+            }
+        }));
+    }
+
+    fn start_incoming_peer_message_listener(&mut self, cx: &mut Context<Self>) {
+        if self.incoming_peer_message_task.is_some() {
+            return;
+        }
+        let Some(transport) = self.peer_transport.as_ref() else {
+            return;
+        };
+        let mut incoming_messages = transport.subscribe_incoming_messages();
+        self.incoming_peer_message_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                match incoming_messages.recv().await {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let store = this
+                            .update(cx, |state, _| {
+                                state.current_user.as_ref().and(state.local_chat.clone())
+                            })
+                            .ok()
+                            .flatten();
+                        let Some(store) = store else {
+                            continue;
+                        };
+                        let snapshot = cx
+                            .background_spawn(
+                                async move { (store.messages(), store.conversations()) },
+                            )
+                            .await;
+                        let _ = this.update(cx, |state, cx| match snapshot {
+                            (Ok(messages), Ok(conversations)) => {
+                                if state.current_user.is_none() {
+                                    return;
+                                }
+                                state.peer_message_revision =
+                                    state.peer_message_revision.wrapping_add(1);
+                                let selected_id = state.selected_conversation.as_deref();
+                                let has_new_selected_message = selected_id.is_some_and(|id| {
+                                    messages.iter().any(|message| {
+                                        message.conversation_id == id
+                                            && !state
+                                                .messages
+                                                .iter()
+                                                .any(|existing| existing.id == message.id)
+                                    })
+                                });
+                                state.messages = messages;
+                                state.conversations = conversations;
+                                if has_new_selected_message {
+                                    state.message_scroll_handle.scroll_to_bottom();
+                                }
+                                cx.notify();
+                            }
+                            (Err(error), _) | (_, Err(error)) => {
+                                if state.current_user.is_some() {
+                                    state.set_toast(Some(error), cx);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }));
@@ -2619,6 +2742,7 @@ impl AppState {
             _ => None,
         };
         self.incoming_poll_task = None;
+        self.incoming_peer_message_task = None;
         self.last_poll_error = None;
         self.pending_attachments.clear();
         self.attachment_uploads_in_progress = 0;
@@ -2909,39 +3033,69 @@ fn transmit_voice_signal(
     description: Option<String>,
     candidate: Option<String>,
 ) -> Result<(), String> {
+    let started = Instant::now();
     let sent_at = timestamp()?;
-    let mut failures = Vec::new();
     let conversation_id = group_id.clone().unwrap_or_else(|| call_id.clone());
-    for target in targets {
-        let VoiceSignalTarget { peer, participants } = target;
-        let signal = VoiceSignal {
-            call_id: call_id.clone(),
-            conversation_id: conversation_id.clone(),
-            initiator_id: initiator_id.clone(),
-            action,
-            participants,
-            description: description.clone(),
-            candidate: candidate.clone(),
-        };
-        let result = (|| {
-            let body = signal.encode()?;
-            let message_id = new_id()?;
-            let envelope = relay::encrypt(
-                private_key.as_slice(),
-                &peer.id,
-                &peer.id,
-                &message_id,
-                &sent_at,
-                group_id.as_deref(),
-                &body,
-            )?;
-            api.send_relay_message(&token, &peer.id, group_id.as_deref(), &envelope)
-                .map_err(|error| error.message)
-        })();
-        if let Err(error) = result {
-            failures.push(format!("@{}: {error}", peer.username));
-        }
-    }
+    let target_count = targets.len();
+    let failures = std::thread::scope(|scope| {
+        targets
+            .into_iter()
+            .map(|target| {
+                let api = api.clone();
+                let VoiceSignalTarget { peer, participants } = target;
+                let token = &token;
+                let private_key = private_key.as_slice();
+                let call_id = &call_id;
+                let conversation_id = &conversation_id;
+                let initiator_id = &initiator_id;
+                let group_id = group_id.as_deref();
+                let description = description.as_deref();
+                let candidate = candidate.as_deref();
+                let sent_at = &sent_at;
+                scope.spawn(move || {
+                    let signal = VoiceSignal {
+                        call_id: call_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        initiator_id: initiator_id.clone(),
+                        action,
+                        participants,
+                        description: description.map(str::to_string),
+                        candidate: candidate.map(str::to_string),
+                    };
+                    let result = (|| {
+                        let body = signal.encode()?;
+                        let message_id = new_id()?;
+                        let envelope = relay::encrypt(
+                            private_key,
+                            &peer.id,
+                            &peer.id,
+                            &message_id,
+                            sent_at,
+                            group_id,
+                            &body,
+                        )?;
+                        api.send_relay_message(token, &peer.id, group_id, &envelope)
+                            .map_err(|error| error.message)
+                    })();
+                    result
+                        .err()
+                        .map(|error| format!("@{}: {error}", peer.username))
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|worker| match worker.join() {
+                Ok(Some(error)) => Some(error),
+                Ok(None) => None,
+                Err(_) => Some("A voice signaling worker stopped unexpectedly.".into()),
+            })
+            .collect::<Vec<_>>()
+    });
+    eprintln!(
+        "Voice signaling {:?} to {target_count} peer(s) completed in {} ms.",
+        action,
+        started.elapsed().as_millis()
+    );
     if failures.is_empty() {
         Ok(())
     } else {

@@ -401,12 +401,6 @@ impl AccountApiClient {
         })
     }
 
-    pub(crate) fn independent_client(&self) -> Result<Self, AccountApiError> {
-        let mut client = Self::new(self.base_url.as_str())?;
-        client.device_auth = self.device_auth.clone();
-        Ok(client)
-    }
-
     pub(crate) fn without_device_auth(&self) -> Self {
         let mut client = self.clone();
         client.device_auth = None;
@@ -2149,19 +2143,35 @@ mod tests {
     }
 
     #[test]
-    fn presence_heartbeat_uses_post() {
+    fn presence_heartbeats_reuse_the_http_connection() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
             (0..3)
                 .map(|_| {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut request_line = String::new();
                     reader.read_line(&mut request_line).unwrap();
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        if header == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) = header
+                            .strip_prefix("Content-Length: ")
+                            .or_else(|| header.strip_prefix("content-length: "))
+                        {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; content_length];
+                    reader.read_exact(&mut body).unwrap();
                     stream
                         .write_all(
-                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
                         )
                         .unwrap();
                     request_line
@@ -2171,12 +2181,7 @@ mod tests {
 
         let client = AccountApiClient::new(&format!("http://{address}")).unwrap();
         let requests = (0..3)
-            .map(|_| {
-                client
-                    .independent_client()
-                    .unwrap()
-                    .publish_presence(&"a".repeat(64), 47831)
-            })
+            .map(|_| client.publish_presence(&"a".repeat(64), 47831))
             .collect::<Result<Vec<_>, _>>();
         assert!(requests.is_ok());
 

@@ -984,7 +984,16 @@ impl AppState {
                 return;
             }
         };
-        if *state_rx.borrow() == webrtc::peer_connection::RTCPeerConnectionState::Connected {
+        let mut media_rx = match transport.voice_peer_media_state(&peer.id, &call_id) {
+            Ok(media_rx) => media_rx,
+            Err(error) => {
+                self.set_toast(Some(error), cx);
+                return;
+            }
+        };
+        if *state_rx.borrow() == webrtc::peer_connection::RTCPeerConnectionState::Connected
+            && *media_rx.borrow()
+        {
             self.handle_voice_peer_state(
                 &peer,
                 &call_id,
@@ -995,8 +1004,24 @@ impl AppState {
             );
         }
         cx.spawn(async move |this, cx| {
-            while state_rx.changed().await.is_ok() {
-                let connection_state = *state_rx.borrow_and_update();
+            loop {
+                let changed = tokio::select! {
+                    result = state_rx.changed() => result.is_ok(),
+                    result = media_rx.changed() => result.is_ok(),
+                };
+                if !changed {
+                    break;
+                }
+                let state = *state_rx.borrow_and_update();
+                let media_ready = *media_rx.borrow_and_update();
+                let connection_state = if state
+                    == webrtc::peer_connection::RTCPeerConnectionState::Connected
+                    && !media_ready
+                {
+                    webrtc::peer_connection::RTCPeerConnectionState::Connecting
+                } else {
+                    state
+                };
                 let should_continue =
                     connection_state != webrtc::peer_connection::RTCPeerConnectionState::Closed;
                 let _ = this.update(cx, |state, cx| {

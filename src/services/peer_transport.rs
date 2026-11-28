@@ -1,10 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::UdpSocket,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
+    time::Instant,
 };
 
 use ring::signature::{self, KeyPair};
@@ -35,6 +37,7 @@ pub(crate) struct PeerContext {
 pub struct PeerTransport {
     context: Arc<RwLock<Option<PeerContext>>>,
     voice_calls: Arc<RwLock<HashMap<String, Arc<VoiceCall>>>>,
+    in_flight_messages: Arc<RwLock<HashSet<(String, String)>>>,
     p2p: P2pTransport,
     port: u16,
 }
@@ -81,6 +84,7 @@ impl PeerTransport {
         Ok(Self {
             context: Arc::new(RwLock::new(None)),
             voice_calls: Arc::new(RwLock::new(HashMap::new())),
+            in_flight_messages: Arc::new(RwLock::new(HashSet::new())),
             p2p: P2pTransport::new(port),
             port,
         })
@@ -235,6 +239,16 @@ impl PeerTransport {
             .ok_or_else(|| "The WebRTC peer session is not available yet.".to_string())
     }
 
+    pub fn voice_peer_media_state(
+        &self,
+        peer_id: &str,
+        call_id: &str,
+    ) -> Result<tokio::sync::watch::Receiver<bool>, String> {
+        self.voice_call(call_id)?
+            .peer_media_state(peer_id)
+            .ok_or_else(|| "The WebRTC peer media session is not available yet.".to_string())
+    }
+
     pub fn set_voice_call_muted(&self, call_id: &str, muted: bool) -> Result<(), String> {
         self.voice_call(call_id)?.set_muted(muted);
         Ok(())
@@ -265,6 +279,54 @@ impl PeerTransport {
     pub fn send(&self, peer: &User, message: &Message) -> Result<(), String> {
         let context = self.signed_in_context()?;
         self.p2p.send(peer, message, &context)
+    }
+
+    pub(crate) fn send_async(&self, peer: &User, message: &Message) -> Result<(), String> {
+        let key = (peer.id.clone(), message.id.clone());
+        let mut in_flight = self
+            .in_flight_messages
+            .write()
+            .map_err(|_| "Peer message delivery is unavailable.".to_string())?;
+        if !in_flight.insert(key.clone()) {
+            return Ok(());
+        }
+        drop(in_flight);
+
+        let transport = self.clone();
+        let peer = peer.clone();
+        let message = message.clone();
+        let in_flight_messages = self.in_flight_messages.clone();
+        let worker_key = key.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("resonance-peer-message".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = transport.send(&peer, &message);
+                eprintln!(
+                    "Peer message delivery attempt completed in {} ms (delivered: {}).",
+                    started.elapsed().as_millis(),
+                    result.is_ok()
+                );
+                if let Err(error) = result {
+                    eprintln!("Direct peer message delivery failed: {error}");
+                }
+                if let Ok(mut in_flight) = in_flight_messages.write() {
+                    in_flight.remove(&worker_key);
+                }
+            })
+        {
+            if let Ok(mut in_flight) = self.in_flight_messages.write() {
+                in_flight.remove(&key);
+            }
+            return Err(format!(
+                "Could not start direct peer message delivery: {error}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn subscribe_incoming_messages(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.p2p.subscribe_incoming_messages()
     }
 
     pub fn request_identity_verification(&self, peer: &User) -> Result<String, String> {
