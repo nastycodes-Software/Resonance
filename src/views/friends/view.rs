@@ -651,6 +651,7 @@ fn input_field(
                 let focus = state.input_focus.clone();
                 window.focus(&focus, cx);
                 cx.notify();
+                cx.stop_propagation();
             }),
         )
 }

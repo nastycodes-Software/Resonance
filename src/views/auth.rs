@@ -185,28 +185,28 @@ fn input_field(
 ) -> impl IntoElement {
     let focus = state.input_focus.clone();
     let active = state.active_input == field && focus.is_focused(window);
-    let (displayed_value, selection, wrap) = if field == InputField::Password {
-        (
-            "•".repeat(value.graphemes(true).count()),
-            state.selection_range(),
-            false,
-        )
+    let (displayed_value, selection) = if field == InputField::Password {
+        ("•".repeat(value.graphemes(true).count()), state.selection_range())
     } else if field == InputField::InviteCode {
-        let displayed_value = value
-            .graphemes(true)
-            .map(|grapheme| format!("{grapheme}\u{200B}"))
-            .collect::<String>();
+        const VISIBLE_GRAPHEMES: usize = 42;
+        let graphemes = value.graphemes(true).collect::<Vec<_>>();
         let selection = state.selection_range();
-        (
-            displayed_value,
-            selection.start * 2..selection.end * 2,
-            true,
-        )
+        let selection = selection.start.min(graphemes.len())..selection.end.min(graphemes.len());
+        let start = selection.end.saturating_sub(VISIBLE_GRAPHEMES);
+        let end = (start + VISIBLE_GRAPHEMES).min(graphemes.len());
+        let mut displayed_value = String::new();
+        displayed_value.extend(graphemes[start..end].iter().copied());
+        let selection_start = selection.start.clamp(start, end) - start;
+        let selection_end = selection.end.clamp(start, end) - start;
+        (displayed_value, selection_start..selection_end)
     } else {
-        (value.to_string(), state.selection_range(), false)
+        (value.to_string(), state.selection_range())
     };
     form_field::wrapper().child(form_field::label(label)).child(
         form_field::input_frame(active)
+            .when(field == InputField::InviteCode, |frame| {
+                frame.overflow_hidden()
+            })
             .track_focus(&focus)
             .id(format!("input-{label}"))
             .child(input_text::render(
@@ -214,7 +214,7 @@ fn input_field(
                 placeholder,
                 selection,
                 active,
-                wrap,
+                false,
             ))
             .on_mouse_down(
                 MouseButton::Left,
@@ -222,6 +222,7 @@ fn input_field(
                     state.activate_input(field);
                     window.focus(&state.input_focus.clone(), cx);
                     cx.notify();
+                    cx.stop_propagation();
                 }),
             ),
     )
@@ -261,6 +262,7 @@ fn remember_me(state: &AppState, cx: &mut Context<AppState>) -> impl IntoElement
                 let focus = state.input_focus.clone();
                 window.focus(&focus, cx);
                 state.toggle_remember_me(cx);
+                cx.stop_propagation();
             }),
         )
 }

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use gpui::Entity;
 use gpui::{
-    AppContext, ClipboardItem, Context, FocusHandle, Image, ImageFormat, IntoElement, KeyDownEvent,
-    PathPromptOptions, Render, ScrollHandle, Task, Window, px, rgb,
+    AppContext, ClipboardItem, Context, FocusHandle, Image, ImageFormat, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Render, ScrollHandle,
+    Styled, Task, Window, div, px, rgb,
 };
 use serde::{Deserialize, Serialize};
 use sqlly_textbox::{ComponentStyle, Mode, TextBox, TextWrap, VerticalAlign};
@@ -78,6 +79,7 @@ fn same_group_member_ids(members: &[User], member_ids: &[String]) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputField {
+    Inactive,
     Username,
     DisplayName,
     InviteCode,
@@ -3206,11 +3208,18 @@ impl Render for AppState {
             self.message_input
                 .update(cx, |input, cx| input.set_value(value, cx));
         }
-        if self.current_user.is_none() {
+        let content = if self.current_user.is_none() {
             crate::views::auth::render(self, window, cx).into_any_element()
         } else {
             crate::layout::app_shell::render(self, window, cx).into_any_element()
-        }
+        };
+        div()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|state, _, window, cx| state.deactivate_input(window, cx)),
+            )
+            .child(content)
     }
 }
 

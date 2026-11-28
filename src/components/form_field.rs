@@ -31,5 +31,4 @@ pub fn input_frame(focused: bool) -> Div {
         .bg(rgb(colors::CANVAS))
         .text_sm()
         .text_color(rgb(colors::TEXT))
-        .focus(|style| style.border_color(rgb(colors::FOCUS)))
 }

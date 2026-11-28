@@ -29,7 +29,10 @@ pub fn render(
                 dialog::overlay()
                     .id("settings-modal-overlay")
                     .backdrop_blur(px(8.0))
-                    .on_any_mouse_down(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .on_any_mouse_down(cx.listener(|state, _, window, cx| {
+                        state.deactivate_input(window, cx);
+                        cx.stop_propagation();
+                    }))
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                     .child(
                         dialog::surface()
@@ -74,7 +77,10 @@ pub fn render(
                         .justify_center()
                         .bg(hsla(0.0, 0.0, 0.0, 0.72))
                         .backdrop_blur(px(8.0))
-                        .on_any_mouse_down(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .on_any_mouse_down(cx.listener(|state, _, window, cx| {
+                            state.deactivate_input(window, cx);
+                            cx.stop_propagation();
+                        }))
                         .on_click(cx.listener(|state, _, _, cx| state.close_image_preview(cx)))
                         .child(
                             div()
