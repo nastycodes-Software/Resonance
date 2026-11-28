@@ -275,6 +275,14 @@ impl PeerTransport {
         self.p2p.request_identity_verification(peer)
     }
 
+    pub(crate) fn automatically_verify_identity(&self, peer: &User) -> Result<(), String> {
+        let context = self.signed_in_context()?;
+        if !context.friends.contains_key(&peer.id) {
+            return Err("The participant is no longer in the local friend list.".into());
+        }
+        self.p2p.automatically_verify_identity(peer)
+    }
+
     pub fn respond_to_identity_verification(
         &self,
         peer: &User,
