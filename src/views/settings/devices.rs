@@ -428,7 +428,6 @@ pub fn render(state: &AppState, window: &Window, cx: &mut Context<AppState>) -> 
                                 },
                             ))
                             .bg(rgb(colors::CANVAS))
-                            .focus(|style| style.border_color(rgb(colors::ACCENT)))
                             .text_sm()
                             .text_color(rgb(colors::TEXT))
                             .child(input_text::render(
@@ -446,6 +445,7 @@ pub fn render(state: &AppState, window: &Window, cx: &mut Context<AppState>) -> 
                                     let focus = state.input_focus.clone();
                                     window.focus(&focus, cx);
                                     cx.notify();
+                                    cx.stop_propagation();
                                 }),
                             ),
                     )

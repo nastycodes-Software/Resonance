@@ -467,8 +467,6 @@ fn group_name_input(
             colors::BORDER
         }))
         .bg(rgb(colors::CANVAS))
-        .focus(|style| style.border_color(rgb(colors::ACCENT)))
-        .focus_visible(|style| style.shadow_sm())
         .text_sm()
         .text_color(rgb(colors::TEXT))
         .child(input_text::render(
@@ -485,6 +483,7 @@ fn group_name_input(
                 let focus = state.input_focus.clone();
                 window.focus(&focus, cx);
                 cx.notify();
+                cx.stop_propagation();
             }),
         )
         .on_key_down(cx.listener(|state, event: &KeyDownEvent, _, cx| {

@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{Animation, AnimationExt, IntoElement, div, px, rgb};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::theme::colors;
+use crate::theme::{colors, typography};
 
 pub fn render(
     value: &str,
@@ -44,6 +44,11 @@ fn render_value(
     let start = char_offset_to_byte(&displayed_value, selection.start);
     let end = char_offset_to_byte(&displayed_value, selection.end);
     let mut rendered = div().flex().items_center();
+    rendered = if wrap {
+        rendered.min_h(px(typography::BODY_LINE_HEIGHT))
+    } else {
+        rendered.h(px(typography::BODY_LINE_HEIGHT))
+    };
     if wrap {
         rendered = rendered
             .w_full()
@@ -66,7 +71,13 @@ fn render_value(
             rendered = rendered.child(prefix.to_string());
         }
         if focused && selection.is_empty() {
-            rendered = rendered.child(blinking_caret());
+            rendered = rendered.child(
+                div()
+                    .h(px(typography::BODY_LINE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(blinking_caret()),
+            );
         } else if !selected.is_empty() {
             rendered = rendered.child(
                 div()

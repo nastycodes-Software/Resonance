@@ -228,14 +228,8 @@ impl Element for TextBoxElement {
         let line_height = input.style_ref().line_height;
         let min_height = input.style_ref().min_height;
 
-        // Keep the last measured height while text changes; paint updates it
-        // once the new wrapping is known.
         let logical_lines = state.text().split('\n').count().max(1);
-        let measured_rows = input.last_layout_rows.unwrap_or(logical_lines);
-        let mut rows = measured_rows.max(min_lines);
-        if let Some(max) = max_lines {
-            rows = rows.min(max.max(min_lines));
-        }
+        let rows = layout_row_count(logical_lines, input.last_layout_rows, min_lines, max_lines);
 
         let content_height = line_height * rows as f32;
         let height = content_height.max(min_height);
@@ -526,6 +520,19 @@ impl Element for TextBoxElement {
 // helpers
 // ----------------------------------------------------------------------------
 
+fn layout_row_count(
+    logical_lines: usize,
+    measured_rows: Option<usize>,
+    min_lines: usize,
+    max_lines: Option<usize>,
+) -> usize {
+    let rows = measured_rows
+        .unwrap_or(logical_lines)
+        .max(logical_lines)
+        .max(min_lines);
+    max_lines.map_or(rows, |max| rows.min(max.max(min_lines)))
+}
+
 fn build_text_runs(
     text: &str,
     color: Hsla,
@@ -703,6 +710,22 @@ fn build_selection_quads(
         }
     }
     quads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layout_row_count;
+
+    #[test]
+    fn explicit_newlines_expand_using_the_current_text() {
+        assert_eq!(layout_row_count(2, Some(1), 1, Some(6)), 2);
+    }
+
+    #[test]
+    fn measured_wrap_height_is_kept_within_line_limits() {
+        assert_eq!(layout_row_count(2, Some(4), 1, Some(6)), 4);
+        assert_eq!(layout_row_count(8, Some(4), 1, Some(6)), 6);
+    }
 }
 
 fn build_caret_quad(

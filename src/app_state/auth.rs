@@ -22,6 +22,19 @@ impl AppState {
         self.input_selection_reversed = false;
     }
 
+    pub fn deactivate_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_input == InputField::Inactive {
+            return;
+        }
+        if self.input_focus.is_focused(window) {
+            window.blur();
+        }
+        self.active_input = InputField::Inactive;
+        self.input_selection = 0..0;
+        self.input_selection_reversed = false;
+        cx.notify();
+    }
+
     pub fn selection_range(&self) -> Range<usize> {
         let length = self
             .active_input_text()
@@ -41,6 +54,7 @@ impl AppState {
 
     pub(super) fn active_input_text(&self) -> Option<&str> {
         match self.active_input {
+            InputField::Inactive => None,
             InputField::Username => Some(&self.username_input),
             InputField::DisplayName => Some(&self.display_name_input),
             InputField::InviteCode => Some(&self.invite_code_input),
@@ -193,6 +207,7 @@ impl AppState {
 
     pub(super) fn active_input_mut(&mut self) -> Option<&mut String> {
         match self.active_input {
+            InputField::Inactive => None,
             InputField::Username => Some(&mut self.username_input),
             InputField::DisplayName => Some(&mut self.display_name_input),
             InputField::InviteCode => Some(&mut self.invite_code_input),
@@ -217,6 +232,9 @@ impl AppState {
     }
 
     pub fn handle_input_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.active_input == InputField::Inactive {
+            return;
+        }
         if self.active_input == InputField::DeviceName && self.device_rename_target.is_none() {
             return;
         }

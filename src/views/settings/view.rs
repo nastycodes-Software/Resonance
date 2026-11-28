@@ -170,7 +170,10 @@ fn device_rename_dialog(
         .items_center()
         .justify_center()
         .bg(hsla(0.0, 0.0, 0.0, 0.68))
-        .on_any_mouse_down(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_any_mouse_down(cx.listener(|state, _, window, cx| {
+            state.deactivate_input(window, cx);
+            cx.stop_propagation();
+        }))
         .on_key_down(cx.listener(|state, event: &KeyDownEvent, _, cx| {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
                 state.cancel_device_rename(cx);
@@ -241,7 +244,6 @@ fn device_rename_dialog(
                             colors::BORDER
                         }))
                         .bg(rgb(colors::CANVAS))
-                        .focus(|style| style.border_color(rgb(colors::ACCENT)))
                         .text_sm()
                         .text_color(rgb(colors::TEXT))
                         .child(input_text::render(
@@ -258,6 +260,7 @@ fn device_rename_dialog(
                                 let focus = state.input_focus.clone();
                                 window.focus(&focus, cx);
                                 cx.notify();
+                                cx.stop_propagation();
                             }),
                         ),
                 )
