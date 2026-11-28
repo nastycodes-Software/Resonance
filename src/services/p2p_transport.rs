@@ -16,7 +16,10 @@ use libp2p::{
     tcp, tls, yamux,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{runtime::Builder as RuntimeBuilder, sync::mpsc as tokio_mpsc};
+use tokio::{
+    runtime::Builder as RuntimeBuilder,
+    sync::{broadcast, mpsc as tokio_mpsc},
+};
 
 use crate::{
     models::{message::Message, user::User},
@@ -127,6 +130,7 @@ pub struct P2pTransport {
     port: u16,
     commands: Arc<Mutex<Option<tokio_mpsc::Sender<Command>>>>,
     identity_verification_requests: Arc<Mutex<Vec<PendingIdentityVerification>>>,
+    incoming_messages: broadcast::Sender<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -137,11 +141,17 @@ pub struct PendingIdentityVerification {
 
 impl P2pTransport {
     pub fn new(port: u16) -> Self {
+        let (incoming_messages, _) = broadcast::channel(128);
         Self {
             port,
             commands: Arc::new(Mutex::new(None)),
             identity_verification_requests: Arc::new(Mutex::new(Vec::new())),
+            incoming_messages,
         }
+    }
+
+    pub(crate) fn subscribe_incoming_messages(&self) -> broadcast::Receiver<()> {
+        self.incoming_messages.subscribe()
     }
 
     pub(crate) fn configure(&self, context: &PeerContext) -> Result<(), String> {
@@ -182,6 +192,7 @@ impl P2pTransport {
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let port = self.port;
         let identity_verification_requests = self.identity_verification_requests.clone();
+        let incoming_messages = self.incoming_messages.clone();
         thread::Builder::new()
             .name("resonance-libp2p".into())
             .spawn(move || {
@@ -222,6 +233,7 @@ impl P2pTransport {
                                     relay_addresses,
                                     local_peer_id,
                                     identity_verification_requests,
+                                    incoming_messages,
                                 )
                                 .await;
                             }
@@ -485,6 +497,7 @@ async fn run_swarm(
     relay_addresses: Vec<Multiaddr>,
     local_peer_id: PeerId,
     identity_verification_requests: Arc<Mutex<Vec<PendingIdentityVerification>>>,
+    incoming_messages: broadcast::Sender<()>,
 ) {
     let mut peers = HashMap::new();
     update_peer_addresses(swarm, &mut peers, friends);
@@ -673,6 +686,7 @@ async fn run_swarm(
                     request_response::Event::Message { peer, message, .. } => match message {
                         request_response::Message::Request { request, channel, .. } => {
                             let response = receive_message(&context, &peers, peer, request);
+                            notify_incoming_message(&incoming_messages, response.accepted);
                             if let Err(error) = swarm.behaviour_mut().requests.send_response(channel, response) {
                                 eprintln!("Could not respond to a libp2p message request: {error:?}");
                             }
@@ -923,6 +937,12 @@ fn receive_message(
             accepted: false,
             error: Some(error),
         },
+    }
+}
+
+fn notify_incoming_message(incoming_messages: &broadcast::Sender<()>, accepted: bool) {
+    if accepted {
+        let _ = incoming_messages.send(());
     }
 }
 
@@ -1298,6 +1318,16 @@ mod tests {
     };
     use std::sync::Arc;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn incoming_message_notifications_are_sent_only_after_acceptance() {
+        let (sender, mut receiver) = broadcast::channel(1);
+
+        notify_incoming_message(&sender, false);
+        assert!(receiver.try_recv().is_err());
+        notify_incoming_message(&sender, true);
+        assert!(receiver.try_recv().is_ok());
+    }
 
     #[test]
     fn accepted_live_verification_trusts_the_authenticated_keys_on_both_devices() {

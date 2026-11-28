@@ -397,6 +397,7 @@ pub(super) fn send_message_work(
     private_key: Zeroizing<Vec<u8>>,
     peer_transport: Option<PeerTransport>,
 ) -> Result<SendMessageCompletion, String> {
+    let send_started = Instant::now();
     let author_id = message.author_id.clone();
     for peer in &peers {
         store.ensure_identity_not_changed(peer)?;
@@ -462,6 +463,7 @@ pub(super) fn send_message_work(
         store.add_message(message.clone(), &peers[0])?;
     }
 
+    let encryption_and_persistence_ms = send_started.elapsed().as_millis();
     let mut relay_deliveries = 0;
     let mut group_deliveries = message.group_deliveries.clone();
     let delivery = (|| {
@@ -548,21 +550,18 @@ pub(super) fn send_message_work(
                 }
                 Err(error) => return Err(error),
             };
-            if !group_commit_pending && let Some(transport) = peer_transport.clone() {
-                let peer = peer.clone();
-                let message = message.clone();
-                if let Err(error) = std::thread::Builder::new()
-                    .name("resonance-peer-message".into())
-                    .spawn(move || {
-                        if let Err(error) = transport.send(&peer, &message) {
-                            eprintln!("Direct peer message delivery failed: {error}");
-                        }
-                    })
-                {
-                    eprintln!("Could not start direct peer message delivery: {error}");
+            if !group_commit_pending && let Some(transport) = peer_transport.as_ref() {
+                if let Err(error) = transport.send_async(peer, &message) {
+                    eprintln!("{error}");
                 }
             }
-            match api.send_relay_message(&token, &peer.id, group_id, &envelope) {
+            let relay_started = Instant::now();
+            let relay_result = api.send_relay_message(&token, &peer.id, group_id, &envelope);
+            eprintln!(
+                "Message relay enqueue completed in {} ms.",
+                relay_started.elapsed().as_millis()
+            );
+            match relay_result {
                 Ok(queue_sequence) => {
                     if let Err(error) =
                         store.set_message_queue_sequence(&message.id, queue_sequence)
@@ -654,6 +653,11 @@ pub(super) fn send_message_work(
         .attachments()
         .map(|attachment| attachment.attachment_id.clone())
         .collect();
+    eprintln!(
+        "Message encryption and persistence completed in {encryption_and_persistence_ms} ms; full send processing took {} ms for {} recipient(s).",
+        send_started.elapsed().as_millis(),
+        peers.len()
+    );
     Ok(SendMessageCompletion {
         messages,
         conversations,
@@ -1200,12 +1204,10 @@ pub(super) fn retry_pending_direct_messages(
                     continue;
                 };
                 if !group_commit_pending
-                    && peer_transport
-                        .is_some_and(|transport| transport.send(peer, &message).is_ok())
+                    && let Some(transport) = peer_transport
+                    && let Err(error) = transport.send_async(peer, &message)
                 {
-                    delivery.state = RecipientDeliveryState::Delivered;
-                    delivery.delivered_at = Some(timestamp()?);
-                    store.update_group_delivery(&message.id, delivery.clone())?;
+                    eprintln!("{error}");
                 }
                 let Some(payload) = message.encrypted_payload.as_deref() else {
                     delivery.state = RecipientDeliveryState::Rejected;
@@ -1311,10 +1313,12 @@ pub(super) fn retry_pending_direct_messages(
         let mut permanently_failed = false;
         let mut delivery_failures = Vec::new();
         for peer in recipients {
-            let directly_delivered = !group_commit_pending
-                && peer_transport.is_some_and(|transport| transport.send(peer, &message).is_ok());
-            if directly_delivered {
-                continue;
+            if relay_retry_due
+                && !group_commit_pending
+                && let Some(transport) = peer_transport
+                && let Err(error) = transport.send_async(peer, &message)
+            {
+                eprintln!("{error}");
             }
             all_delivered = false;
             if relay_retry_due {
@@ -1370,49 +1374,90 @@ pub(super) fn poll_account(
     peer_transport: Option<PeerTransport>,
     port: Option<u16>,
     read_conversation_id: Option<String>,
+    poll_profile: bool,
+    run_maintenance: bool,
 ) -> RemotePollReport {
-    let api = match api.independent_client() {
-        Ok(api) => api,
-        Err(error) => {
-            return RemotePollReport {
-                friends: None,
-                friend_requests: None,
-                outgoing_friend_requests: None,
-                new_friends: Vec::new(),
-                messages: store.messages(),
-                conversations: store.conversations(),
-                voice_signals: Vec::new(),
-                errors: vec![error.message],
-            };
-        }
-    };
+    let poll_started = Instant::now();
     let mut errors = Vec::new();
-    if let Some(port) = port {
-        if let Err(error) = api.publish_presence(&token, port) {
-            errors.push(error.message);
-        }
-    }
-    let friends = match api.friends(&token) {
-        Ok(friends) => Some(friends),
+    let failed_poll_worker = |operation: &str| AccountApiError {
+        status: None,
+        message: format!("The account {operation} worker stopped unexpectedly."),
+    };
+    let inbox_fetch_started = Instant::now();
+    let (profile_results, inbox) = std::thread::scope(|scope| {
+        let profile_results = poll_profile.then(|| {
+            let presence =
+                scope.spawn(|| port.map_or(Ok(()), |port| api.publish_presence(&token, port)));
+            let friends = scope.spawn(|| api.friends(&token));
+            let friend_requests = scope.spawn(|| api.friend_requests(&token));
+            let outgoing_requests = scope.spawn(|| api.outgoing_friend_requests(&token));
+            (
+                presence
+                    .join()
+                    .unwrap_or_else(|_| Err(failed_poll_worker("presence"))),
+                friends
+                    .join()
+                    .unwrap_or_else(|_| Err(failed_poll_worker("friends"))),
+                friend_requests
+                    .join()
+                    .unwrap_or_else(|_| Err(failed_poll_worker("friend-request"))),
+                outgoing_requests
+                    .join()
+                    .unwrap_or_else(|_| Err(failed_poll_worker("outgoing friend-request"))),
+            )
+        });
+        let inbox = scope.spawn(|| api.pending_relay_messages(&token));
+        (
+            profile_results,
+            inbox
+                .join()
+                .unwrap_or_else(|_| Err(failed_poll_worker("relay inbox"))),
+        )
+    });
+    let (friends, friend_requests, outgoing_friend_requests) =
+        if let Some((presence_result, friends_result, friend_requests_result, outgoing_result)) =
+            profile_results
+        {
+            if let Err(error) = presence_result {
+                errors.push(error.message);
+            }
+            let friends = match friends_result {
+                Ok(friends) => Some(friends),
+                Err(error) => {
+                    errors.push(error.message);
+                    None
+                }
+            };
+            let friend_requests = match friend_requests_result {
+                Ok(requests) => Some(requests),
+                Err(error) => {
+                    errors.push(error.message);
+                    None
+                }
+            };
+            let outgoing_requests = match outgoing_result {
+                Ok(requests) => Some(requests),
+                Err(error) => {
+                    errors.push(error.message);
+                    None
+                }
+            };
+            (friends, friend_requests, outgoing_requests)
+        } else {
+            (None, None, None)
+        };
+    let remote_pending = match inbox {
+        Ok(pending) => pending,
         Err(error) => {
             errors.push(error.message);
-            None
+            Vec::new()
         }
     };
-    let friend_requests = match api.friend_requests(&token) {
-        Ok(requests) => Some(requests),
-        Err(error) => {
-            errors.push(error.message);
-            None
-        }
-    };
-    let outgoing_friend_requests = match api.outgoing_friend_requests(&token) {
-        Ok(requests) => Some(requests),
-        Err(error) => {
-            errors.push(error.message);
-            None
-        }
-    };
+    eprintln!(
+        "Concurrent account and relay inbox fetch completed in {} ms; {} relay item(s) are pending.",
+        inbox_fetch_started.elapsed().as_millis(),
+        remote_pending.len()
+    );
     let new_friends = match friends.as_deref() {
         Some(friends) => match store.sync_friends(friends) {
             Ok(new_friends) => new_friends,
@@ -1424,15 +1469,6 @@ pub(super) fn poll_account(
         None => Vec::new(),
     };
     let message_friends = friends.as_ref().unwrap_or(&known_friends);
-    if let Err(error) = retry_pending_group_membership_changes(
-        &api,
-        &token,
-        &store,
-        &account_id,
-        private_key.as_slice(),
-    ) {
-        errors.push(error);
-    }
     let mut voice_signals = Vec::new();
     let acknowledge_queued =
         |message_id: &str, lease_token: Option<&str>, state: &str| -> Result<(), AccountApiError> {
@@ -1457,13 +1493,7 @@ pub(super) fn poll_account(
         };
         api.release_relay_message(&token, message_id, lease_token, failure_code)
     };
-    let remote_pending = match api.pending_relay_messages(&token) {
-        Ok(pending) => pending,
-        Err(error) => {
-            errors.push(error.message);
-            Vec::new()
-        }
-    };
+    let inbox_processing_started = Instant::now();
     for queued in &remote_pending {
         if let Err(error) = store.save_pending_inbound_relay(
             &queued.sender_public_key,
@@ -1771,166 +1801,190 @@ pub(super) fn poll_account(
         }
         continue;
     }
-    errors.extend(reconcile_group_rosters(
-        &api,
-        &token,
-        &store,
-        &account_id,
-        private_key.as_slice(),
-    ));
-    if let Err(error) = retry_pending_direct_messages(
-        &api,
-        &token,
-        private_key.as_slice(),
-        &store,
-        &account_id,
-        friends.as_deref().unwrap_or(&known_friends),
-        peer_transport.as_ref(),
-    ) {
-        errors.push(error);
-    }
-    match api.message_receipts(&token) {
-        Ok(receipts) => {
-            let mut group_commit_receipts: HashMap<String, (usize, bool)> = HashMap::new();
-            for receipt in &receipts {
-                let entry = group_commit_receipts
-                    .entry(receipt.message_id.clone())
-                    .or_insert((0, true));
-                entry.0 += 1;
-                entry.1 &= receipt.delivered_at.is_some();
-            }
-            let delivered_group_commits = group_commit_receipts
-                .into_iter()
-                .filter(|(_, (recipient_count, all_delivered))| {
-                    *recipient_count > 0 && *all_delivered
-                })
-                .map(|(message_id, _)| message_id)
-                .collect::<Vec<_>>();
-            if let Err(error) = store.acknowledge_group_commit_deliveries(&delivered_group_commits)
-            {
-                errors.push(error);
-            }
-            let local_messages = match store.messages() {
-                Ok(messages) => messages,
-                Err(error) => {
-                    errors.push(error);
-                    Vec::new()
+    eprintln!(
+        "Relay inbox processing completed in {} ms.",
+        inbox_processing_started.elapsed().as_millis()
+    );
+    if run_maintenance {
+        if let Err(error) = retry_pending_group_membership_changes(
+            &api,
+            &token,
+            &store,
+            &account_id,
+            private_key.as_slice(),
+        ) {
+            errors.push(error);
+        }
+        errors.extend(reconcile_group_rosters(
+            &api,
+            &token,
+            &store,
+            &account_id,
+            private_key.as_slice(),
+        ));
+        if let Err(error) = retry_pending_direct_messages(
+            &api,
+            &token,
+            private_key.as_slice(),
+            &store,
+            &account_id,
+            friends.as_deref().unwrap_or(&known_friends),
+            peer_transport.as_ref(),
+        ) {
+            errors.push(error);
+        }
+        match api.message_receipts(&token) {
+            Ok(receipts) => {
+                let mut group_commit_receipts: HashMap<String, (usize, bool)> = HashMap::new();
+                for receipt in &receipts {
+                    let entry = group_commit_receipts
+                        .entry(receipt.message_id.clone())
+                        .or_insert((0, true));
+                    entry.0 += 1;
+                    entry.1 &= receipt.delivered_at.is_some();
                 }
-            };
-            let local_ids = local_messages
-                .iter()
-                .map(|message| message.id.as_str())
-                .collect::<HashSet<_>>();
-            let group_ids = match store.conversations() {
-                Ok(conversations) => conversations
+                let delivered_group_commits = group_commit_receipts
                     .into_iter()
-                    .filter(|conversation| conversation.is_group())
-                    .map(|conversation| conversation.id)
-                    .collect::<HashSet<_>>(),
-                Err(error) => {
+                    .filter(|(_, (recipient_count, all_delivered))| {
+                        *recipient_count > 0 && *all_delivered
+                    })
+                    .map(|(message_id, _)| message_id)
+                    .collect::<Vec<_>>();
+                if let Err(error) =
+                    store.acknowledge_group_commit_deliveries(&delivered_group_commits)
+                {
                     errors.push(error);
-                    HashSet::new()
                 }
-            };
-            for receipt in receipts {
-                if !local_ids.contains(receipt.message_id.as_str()) {
-                    continue;
-                }
-                let is_group = local_messages
+                let local_messages = match store.messages() {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        errors.push(error);
+                        Vec::new()
+                    }
+                };
+                let local_ids = local_messages
                     .iter()
-                    .find(|message| message.id == receipt.message_id)
-                    .is_some_and(|message| group_ids.contains(&message.conversation_id));
-                if is_group {
-                    let Some(state) = receipt
-                        .delivery_state
-                        .as_deref()
-                        .and_then(RecipientDeliveryState::from_api)
-                    else {
-                        errors.push(format!(
+                    .map(|message| message.id.as_str())
+                    .collect::<HashSet<_>>();
+                let group_ids = match store.conversations() {
+                    Ok(conversations) => conversations
+                        .into_iter()
+                        .filter(|conversation| conversation.is_group())
+                        .map(|conversation| conversation.id)
+                        .collect::<HashSet<_>>(),
+                    Err(error) => {
+                        errors.push(error);
+                        HashSet::new()
+                    }
+                };
+                for receipt in receipts {
+                    if !local_ids.contains(receipt.message_id.as_str()) {
+                        continue;
+                    }
+                    let is_group = local_messages
+                        .iter()
+                        .find(|message| message.id == receipt.message_id)
+                        .is_some_and(|message| group_ids.contains(&message.conversation_id));
+                    if is_group {
+                        let Some(state) = receipt
+                            .delivery_state
+                            .as_deref()
+                            .and_then(RecipientDeliveryState::from_api)
+                        else {
+                            errors.push(format!(
                             "The server returned an invalid group delivery state for message {}.",
                             receipt.message_id
                         ));
-                        continue;
-                    };
-                    let Some(recipient_id) = receipt.recipient_public_key else {
-                        errors.push(format!(
-                            "The server omitted a group recipient for message {}.",
-                            receipt.message_id
-                        ));
-                        continue;
-                    };
-                    let delivery = GroupRecipientDelivery {
-                        recipient_id,
-                        state,
-                        api_accepted: true,
-                        api_failure_permanent: false,
-                        attempts: receipt.attempts.unwrap_or_default().min(u32::from(u8::MAX))
-                            as u8,
-                        next_attempt_at: receipt.next_retry_at,
-                        delivered_at: receipt.delivered_at,
-                        read_at: receipt.read_at,
-                        last_error: receipt.failure_code,
-                        device_available: receipt.device_available.unwrap_or(false),
-                        active_devices: receipt.active_devices.unwrap_or_default(),
-                        pending_devices: receipt.pending_devices.unwrap_or_default(),
-                        delivered_devices: receipt.delivered_devices.unwrap_or_default(),
-                        failed_devices: receipt.failed_devices.unwrap_or_default(),
-                        rejected_devices: receipt.rejected_devices.unwrap_or_default(),
-                        expired_devices: receipt.expired_devices.unwrap_or_default(),
-                    };
-                    if let Err(error) = store.update_group_delivery(&receipt.message_id, delivery) {
-                        errors.push(error);
-                    }
-                } else if let Err(error) =
-                    store.update_receipt(&receipt.message_id, receipt.delivered_at, receipt.read_at)
-                {
-                    errors.push(error);
-                }
-            }
-        }
-        Err(error) => errors.push(error.message),
-    }
-    let local_ids = match store.messages() {
-        Ok(messages) => messages
-            .iter()
-            .map(|message| message.id.clone())
-            .collect::<std::collections::HashSet<_>>(),
-        Err(error) => {
-            errors.push(error);
-            std::collections::HashSet::new()
-        }
-    };
-    match api.inbound_message_receipts(&token) {
-        Ok(receipts) => {
-            for receipt in receipts {
-                if local_ids.contains(&receipt.message_id)
-                    && let Err(error) = store.update_receipt(
+                            continue;
+                        };
+                        let Some(recipient_id) = receipt.recipient_public_key else {
+                            errors.push(format!(
+                                "The server omitted a group recipient for message {}.",
+                                receipt.message_id
+                            ));
+                            continue;
+                        };
+                        let delivery = GroupRecipientDelivery {
+                            recipient_id,
+                            state,
+                            api_accepted: true,
+                            api_failure_permanent: false,
+                            attempts: receipt.attempts.unwrap_or_default().min(u32::from(u8::MAX))
+                                as u8,
+                            next_attempt_at: receipt.next_retry_at,
+                            delivered_at: receipt.delivered_at,
+                            read_at: receipt.read_at,
+                            last_error: receipt.failure_code,
+                            device_available: receipt.device_available.unwrap_or(false),
+                            active_devices: receipt.active_devices.unwrap_or_default(),
+                            pending_devices: receipt.pending_devices.unwrap_or_default(),
+                            delivered_devices: receipt.delivered_devices.unwrap_or_default(),
+                            failed_devices: receipt.failed_devices.unwrap_or_default(),
+                            rejected_devices: receipt.rejected_devices.unwrap_or_default(),
+                            expired_devices: receipt.expired_devices.unwrap_or_default(),
+                        };
+                        if let Err(error) =
+                            store.update_group_delivery(&receipt.message_id, delivery)
+                        {
+                            errors.push(error);
+                        }
+                    } else if let Err(error) = store.update_receipt(
                         &receipt.message_id,
                         receipt.delivered_at,
                         receipt.read_at,
-                    )
-                {
-                    errors.push(error);
+                    ) {
+                        errors.push(error);
+                    }
                 }
             }
+            Err(error) => errors.push(error.message),
         }
-        Err(error) => errors.push(error.message),
-    }
-    match store.messages() {
-        Ok(messages) => {
-            for message in messages.into_iter().filter(|message| {
-                !message.is_mine
-                    && message.read_at.is_some()
-                    && message.delivery_state != "received_direct"
-                    && !message.deleted
-            }) {
-                if let Err(error) = api.send_message_receipt(&token, &message.id, "read") {
-                    errors.push(error.message);
+        let local_ids = match store.messages() {
+            Ok(messages) => messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect::<std::collections::HashSet<_>>(),
+            Err(error) => {
+                errors.push(error);
+                std::collections::HashSet::new()
+            }
+        };
+        match api.inbound_message_receipts(&token) {
+            Ok(receipts) => {
+                for receipt in receipts {
+                    if local_ids.contains(&receipt.message_id)
+                        && let Err(error) = store.update_receipt(
+                            &receipt.message_id,
+                            receipt.delivered_at,
+                            receipt.read_at,
+                        )
+                    {
+                        errors.push(error);
+                    }
                 }
             }
+            Err(error) => errors.push(error.message),
         }
-        Err(error) => errors.push(error),
+        match store.messages() {
+            Ok(messages) => {
+                for message in messages.into_iter().filter(|message| {
+                    !message.is_mine
+                        && message.read_at.is_some()
+                        && message.delivery_state != "received_direct"
+                        && !message.deleted
+                }) {
+                    if let Err(error) = api.send_message_receipt(&token, &message.id, "read") {
+                        errors.push(error.message);
+                    }
+                }
+            }
+            Err(error) => errors.push(error),
+        }
     }
+    eprintln!(
+        "Account polling cycle completed in {} ms.",
+        poll_started.elapsed().as_millis()
+    );
     RemotePollReport {
         friends,
         friend_requests,

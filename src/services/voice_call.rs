@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -55,6 +55,55 @@ const OPUS_PAYLOAD_TYPE: PayloadType = 111;
 struct PeerAudio {
     outgoing: Mutex<VecDeque<i16>>,
     incoming: Mutex<VecDeque<i16>>,
+    outgoing_packets: AtomicU64,
+    incoming_packets: AtomicU64,
+    media_ready: AtomicBool,
+    connected: AtomicBool,
+    media_ready_tx: watch::Sender<bool>,
+    started_at: Instant,
+}
+
+impl PeerAudio {
+    fn record_outgoing_packet(&self) {
+        if !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        self.outgoing_packets.fetch_add(1, Ordering::Relaxed);
+        self.update_media_readiness();
+    }
+
+    fn record_incoming_packet(&self) {
+        if !self.connected.load(Ordering::Acquire) {
+            return;
+        }
+        self.incoming_packets.fetch_add(1, Ordering::Relaxed);
+        self.update_media_readiness();
+    }
+
+    fn update_media_readiness(&self) {
+        if self.outgoing_packets.load(Ordering::Relaxed) == 0
+            || self.incoming_packets.load(Ordering::Relaxed) == 0
+            || self
+                .media_ready
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        self.media_ready_tx.send_replace(true);
+        eprintln!(
+            "Bidirectional WebRTC audio established in {} ms.",
+            self.started_at.elapsed().as_millis()
+        );
+    }
+
+    fn reset_media_readiness(&self) {
+        self.connected.store(false, Ordering::Release);
+        self.outgoing_packets.store(0, Ordering::Relaxed);
+        self.incoming_packets.store(0, Ordering::Relaxed);
+        self.media_ready.store(false, Ordering::Release);
+        self.media_ready_tx.send_replace(false);
+    }
 }
 
 impl Drop for PeerAudio {
@@ -76,6 +125,7 @@ struct AudioBuffers {
 struct VoicePeer {
     connection: Arc<dyn PeerConnection>,
     state: watch::Receiver<RTCPeerConnectionState>,
+    media_ready: watch::Receiver<bool>,
     ice_candidates: Option<tokio_mpsc::UnboundedReceiver<String>>,
 }
 
@@ -133,6 +183,14 @@ impl VoiceCall {
             .ok()?
             .get(peer_id)
             .map(|peer| peer.state.clone())
+    }
+
+    pub fn peer_media_state(&self, peer_id: &str) -> Option<watch::Receiver<bool>> {
+        self.peers
+            .lock()
+            .ok()?
+            .get(peer_id)
+            .map(|peer| peer.media_ready.clone())
     }
 
     pub fn take_ice_candidates(
@@ -385,9 +443,16 @@ impl VoiceCall {
         if self.has_peer(peer_id) {
             return Ok(());
         }
+        let (media_ready_tx, media_ready_rx) = watch::channel(false);
         let peer_audio = Arc::new(PeerAudio {
             outgoing: Mutex::new(VecDeque::new()),
             incoming: Mutex::new(VecDeque::new()),
+            outgoing_packets: AtomicU64::new(0),
+            incoming_packets: AtomicU64::new(0),
+            media_ready: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            media_ready_tx,
+            started_at: Instant::now(),
         });
         self.buffers
             .peers
@@ -480,6 +545,7 @@ impl VoiceCall {
         let peer = VoicePeer {
             connection: Arc::new(connection),
             state: state_rx.clone(),
+            media_ready: media_ready_rx,
             ice_candidates: Some(candidate_rx),
         };
         self.peers
@@ -551,6 +617,7 @@ impl VoiceCall {
                     eprintln!("Could not send Opus audio to {peer_id}: {error}");
                     break;
                 }
+                audio.record_outgoing_packet();
             }
         });
     }
@@ -735,6 +802,11 @@ impl PeerConnectionEventHandler for VoicePeerHandler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            self.audio.connected.store(true, Ordering::Release);
+        } else {
+            self.audio.reset_media_readiness();
+        }
         self.state.send_replace(state);
     }
 
@@ -757,7 +829,10 @@ impl PeerConnectionEventHandler for VoicePeerHandler {
                     TrackRemoteEvent::OnRtpPacket(packet) => {
                         let mut decoded = [0i16; VOICE_SAMPLE_RATE as usize * 120 / 1000];
                         match decoder.decode(packet.payload.as_ref(), &mut decoded, false) {
-                            Ok(samples) => push_bounded(&audio.incoming, &decoded[..samples]),
+                            Ok(samples) => {
+                                push_bounded(&audio.incoming, &decoded[..samples]);
+                                audio.record_incoming_packet();
+                            }
                             Err(error) => {
                                 eprintln!("Could not decode an incoming Opus packet: {error}");
                             }
@@ -1055,6 +1130,34 @@ fn push_bounded(queue: &Mutex<VecDeque<i16>>, samples: &[i16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_media_is_ready_only_after_bidirectional_packets() {
+        let (media_ready_tx, media_ready_rx) = watch::channel(false);
+        let audio = PeerAudio {
+            outgoing: Mutex::new(VecDeque::new()),
+            incoming: Mutex::new(VecDeque::new()),
+            outgoing_packets: AtomicU64::new(0),
+            incoming_packets: AtomicU64::new(0),
+            media_ready: AtomicBool::new(false),
+            connected: AtomicBool::new(true),
+            media_ready_tx,
+            started_at: Instant::now(),
+        };
+
+        audio.record_outgoing_packet();
+        assert!(!*media_ready_rx.borrow());
+        audio.record_incoming_packet();
+        assert!(*media_ready_rx.borrow());
+
+        audio.reset_media_readiness();
+        assert!(!*media_ready_rx.borrow());
+        audio.record_incoming_packet();
+        assert!(!*media_ready_rx.borrow());
+        audio.connected.store(true, Ordering::Release);
+        audio.record_incoming_packet();
+        assert!(!*media_ready_rx.borrow());
+    }
 
     #[test]
     fn opus_encodes_and_decodes_a_twenty_millisecond_voice_frame() {
