@@ -20,13 +20,26 @@ pub(super) fn encode_mls_welcome_payload(
             welcome: record.welcome.clone(),
         })
     } else {
-        serde_json::to_string(&DirectMlsWelcome {
-            conversation_id: mls_group_id.to_string(),
-            welcome: record.welcome.clone(),
-        })
+        encode_direct_mls_welcome_payload(
+            mls_group_id,
+            &DirectMlsWelcome {
+                conversation_id: mls_group_id.to_string(),
+                welcome: record.welcome.clone(),
+            },
+        )
+    }
+}
+
+fn encode_direct_mls_welcome_payload(
+    mls_group_id: &str,
+    welcome: &DirectMlsWelcome,
+) -> Result<String, String> {
+    if welcome.conversation_id != mls_group_id {
+        return Err("The direct MLS welcome refers to a different conversation.".into());
+    }
+    serde_json::to_string(&welcome)
         .map(|payload| format!("{DIRECT_MLS_WELCOME_PREFIX}{payload}"))
         .map_err(|error| format!("Could not encode the direct MLS welcome: {error}"))
-    }
 }
 
 pub(super) fn decode_group_payload(body: &str) -> Result<Option<GroupRelayPayload>, String> {
@@ -101,6 +114,80 @@ pub(super) fn create_mls_group_from_api(
     )?;
     store.save_mls_welcome(conversation_id, &welcome)?;
     Ok(welcome)
+}
+
+fn ensure_direct_mls_group_from_api(
+    api: &AccountApiClient,
+    token: &str,
+    store: &LocalChatStore,
+    account_id: &str,
+    private_key: &[u8],
+    peer: &User,
+) -> Result<Option<MlsWelcomeRecord>, String> {
+    let group_id = MlsService::direct_group_id(account_id, &peer.id)?;
+    let _bootstrap_guard = store.lock_mls_bootstrap()?;
+    if !MlsService::has_group(store, account_id, private_key, &group_id)? {
+        if !is_direct_mls_initiator(account_id, &peer.id) {
+            return Err("Waiting for the peer to establish end-to-end encryption.".into());
+        }
+        create_mls_group_from_api(
+            api,
+            token,
+            store,
+            account_id,
+            private_key,
+            &group_id,
+            std::slice::from_ref(peer),
+        )?;
+    }
+    store.mls_welcome(&group_id)
+}
+
+fn is_direct_mls_initiator(account_id: &str, peer_id: &str) -> bool {
+    account_id < peer_id
+}
+
+pub(super) fn initialize_direct_mls_after_verification(
+    api: &AccountApiClient,
+    token: &str,
+    store: &LocalChatStore,
+    account_id: &str,
+    private_key: &[u8],
+    peer: &User,
+) -> Result<bool, String> {
+    if !is_direct_mls_initiator(account_id, &peer.id) {
+        return Ok(false);
+    }
+    store.ensure_identity_verified(peer)?;
+    let group_id = MlsService::direct_group_id(account_id, &peer.id)?;
+    let Some(record) =
+        ensure_direct_mls_group_from_api(api, token, store, account_id, private_key, peer)?
+    else {
+        return Ok(false);
+    };
+    if record.queued_recipients.iter().any(|id| id == &peer.id) {
+        return Ok(false);
+    }
+    let payload = encode_direct_mls_welcome_payload(
+        &group_id,
+        &DirectMlsWelcome {
+            conversation_id: group_id.clone(),
+            welcome: record.welcome,
+        },
+    )?;
+    let envelope = relay::encrypt(
+        private_key,
+        &peer.id,
+        &peer.id,
+        &record.message_id,
+        &record.sent_at,
+        None,
+        &payload,
+    )?;
+    api.send_relay_message(token, &peer.id, None, &envelope)
+        .map_err(|error| error.message)?;
+    store.mark_mls_welcome_queued(&group_id, &peer.id)?;
+    Ok(true)
 }
 
 pub(super) fn prepare_group_membership_change(
@@ -420,13 +507,11 @@ pub(super) fn send_message_work(
     } else {
         MlsService::direct_group_id(&author_id, &peers[0].id)?
     };
-    let mls_exists =
-        MlsService::has_group(&store, &author_id, private_key.as_slice(), &mls_group_id)?;
-    let mls_welcome = if mls_exists {
+    let mls_welcome = if conversation.is_group()
+        && MlsService::has_group(&store, &author_id, private_key.as_slice(), &mls_group_id)?
+    {
         store.mls_welcome(&mls_group_id)?
-    } else if !conversation.is_group() && author_id > peers[0].id {
-        return Err("Waiting for the peer to establish end-to-end encryption.".into());
-    } else {
+    } else if conversation.is_group() {
         create_mls_group_from_api(
             &api,
             &token,
@@ -438,6 +523,16 @@ pub(super) fn send_message_work(
         )
         .map_err(|error| format!("Could not establish end-to-end encryption: {error}"))?;
         store.mls_welcome(&mls_group_id)?
+    } else {
+        ensure_direct_mls_group_from_api(
+            &api,
+            &token,
+            &store,
+            &author_id,
+            private_key.as_slice(),
+            &peers[0],
+        )
+        .map_err(|error| format!("Could not establish end-to-end encryption: {error}"))?
     };
     let welcome_payload = mls_welcome
         .as_ref()
@@ -1476,22 +1571,29 @@ pub(super) fn poll_account(
                 status: None,
                 message: "The message has no active device delivery lease.".into(),
             })?;
-            api.acknowledge_relay_message(&token, message_id, lease_token, state)?;
-            store
-                .remove_pending_inbound_relay(message_id)
-                .map_err(|message| AccountApiError {
-                    status: None,
-                    message,
-                })
+            settle_inbound_relay_lease(
+                &store,
+                message_id,
+                api.acknowledge_relay_message(&token, message_id, lease_token, state),
+            )
         };
     let release_queued = |message_id: &str,
                           lease_token: Option<&str>,
                           failure_code: &str|
      -> Result<(), AccountApiError> {
         let Some(lease_token) = lease_token else {
-            return Ok(());
+            return store
+                .remove_pending_inbound_relay(message_id)
+                .map_err(|message| AccountApiError {
+                    status: None,
+                    message,
+                });
         };
-        api.release_relay_message(&token, message_id, lease_token, failure_code)
+        settle_inbound_relay_lease(
+            &store,
+            message_id,
+            api.release_relay_message(&token, message_id, lease_token, failure_code),
+        )
     };
     let inbox_processing_started = Instant::now();
     for queued in &remote_pending {
@@ -1730,7 +1832,11 @@ pub(super) fn poll_account(
         let conversation = match received {
             Ok(Some(conversation)) => conversation,
             Ok(None) => {
-                if let Err(error) = store.mark_delivered(&queued.envelope.message_id) {
+                if let Err(error) = mark_local_relay_message_delivered(
+                    &store,
+                    &queued.envelope.message_id,
+                    already_received,
+                ) {
                     errors.push(error);
                     if let Err(error) = release_queued(
                         &queued.envelope.message_id,
@@ -1994,5 +2100,194 @@ pub(super) fn poll_account(
         conversations: store.conversations(),
         voice_signals,
         errors,
+    }
+}
+
+fn mark_local_relay_message_delivered(
+    store: &LocalChatStore,
+    message_id: &str,
+    has_local_message: bool,
+) -> Result<(), String> {
+    if has_local_message {
+        store.mark_delivered(message_id)?;
+    }
+    Ok(())
+}
+
+fn settle_inbound_relay_lease(
+    store: &LocalChatStore,
+    message_id: &str,
+    result: Result<(), AccountApiError>,
+) -> Result<(), AccountApiError> {
+    match result {
+        Ok(()) => {}
+        Err(error) if error.status == Some(409) => {
+            eprintln!("Relay delivery lease is no longer current; waiting for server redelivery.");
+        }
+        Err(error) => return Err(error),
+    }
+    store
+        .remove_pending_inbound_relay(message_id)
+        .map_err(|message| AccountApiError {
+            status: None,
+            message,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DIRECT_MLS_WELCOME_PREFIX, DirectMlsWelcome, encode_direct_mls_welcome_payload,
+        initialize_direct_mls_after_verification, is_direct_mls_initiator,
+        mark_local_relay_message_delivered, settle_inbound_relay_lease,
+    };
+    use crate::services::{
+        account_api_client::{AccountApiClient, AccountApiError},
+        identity::IdentityService,
+        local_chat_store::LocalChatStore,
+        relay::RelayEnvelope,
+    };
+
+    fn pending_relay_store() -> (std::path::PathBuf, LocalChatStore, String) {
+        let directory = std::env::temp_dir().join(format!(
+            "resonance-pending-relay-{}",
+            crate::services::local_chat_store::new_id().unwrap()
+        ));
+        let path = directory.join("chat.json");
+        let store = LocalChatStore::open_at(path, b"pending relay test key").unwrap();
+        let message_id = "a".repeat(32);
+        let sender_id = "b".repeat(64);
+        let envelope = RelayEnvelope {
+            message_id: message_id.clone(),
+            sender_id: sender_id.clone(),
+            recipient_id: "c".repeat(64),
+            group_id: None,
+            sent_at: "1".into(),
+            ephemeral_public_key: String::new(),
+            nonce: String::new(),
+            ciphertext: String::new(),
+            signature: String::new(),
+        };
+        store
+            .save_pending_inbound_relay(&sender_id, &envelope, Some("lease"), Some(1))
+            .unwrap();
+        (directory, store, message_id)
+    }
+
+    #[test]
+    fn protocol_relays_do_not_require_a_local_chat_message_receipt() {
+        let (directory, store, message_id) = pending_relay_store();
+
+        assert!(mark_local_relay_message_delivered(&store, &message_id, false).is_ok());
+        assert!(mark_local_relay_message_delivered(&store, &message_id, true).is_err());
+
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn direct_mls_bootstrap_has_one_deterministic_initiator() {
+        let lower_account = "1".repeat(64);
+        let higher_account = "2".repeat(64);
+
+        assert!(is_direct_mls_initiator(&lower_account, &higher_account));
+        assert!(!is_direct_mls_initiator(&higher_account, &lower_account));
+        assert!(!is_direct_mls_initiator(&lower_account, &lower_account));
+    }
+
+    #[test]
+    fn direct_welcome_payload_cannot_target_another_conversation() {
+        let group_id = "a".repeat(32);
+        let welcome = DirectMlsWelcome {
+            conversation_id: group_id.clone(),
+            welcome: "opaque welcome".into(),
+        };
+
+        let payload = encode_direct_mls_welcome_payload(&group_id, &welcome).unwrap();
+        let encoded = payload.strip_prefix(DIRECT_MLS_WELCOME_PREFIX).unwrap();
+        let decoded: DirectMlsWelcome = serde_json::from_str(encoded).unwrap();
+        assert_eq!(decoded.conversation_id, group_id);
+        assert_eq!(decoded.welcome, "opaque welcome");
+        assert!(encode_direct_mls_welcome_payload(&"b".repeat(32), &welcome).is_err());
+    }
+
+    #[test]
+    fn non_initiator_does_not_create_a_direct_group_during_verification() {
+        let identities = IdentityService::new();
+        let (first, _) = identities
+            .create("mls_first_peer", "First", "first identity password")
+            .unwrap();
+        let (second, _) = identities
+            .create("mls_second_peer", "Second", "second identity password")
+            .unwrap();
+        let (initiator, non_initiator) = if first.user.id < second.user.id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let api = AccountApiClient::new("http://127.0.0.1:1").unwrap();
+        let store = LocalChatStore::in_memory();
+
+        assert!(
+            !initialize_direct_mls_after_verification(
+                &api,
+                "unused",
+                &store,
+                &non_initiator.user.id,
+                non_initiator.private_key(),
+                &initiator.user,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_relay_lease_discards_local_copy_for_server_redelivery() {
+        let (directory, store, message_id) = pending_relay_store();
+
+        settle_inbound_relay_lease(
+            &store,
+            &message_id,
+            Err(AccountApiError {
+                status: Some(409),
+                message: "The device delivery lease is stale.".into(),
+            }),
+        )
+        .unwrap();
+
+        assert!(store.pending_inbound_relays().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn successful_relay_lease_release_waits_for_server_redelivery() {
+        let (directory, store, message_id) = pending_relay_store();
+
+        settle_inbound_relay_lease(&store, &message_id, Ok(())).unwrap();
+
+        assert!(store.pending_inbound_relays().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn transient_relay_lease_errors_keep_local_copy_for_retry() {
+        let (directory, store, message_id) = pending_relay_store();
+
+        let error = settle_inbound_relay_lease(
+            &store,
+            &message_id,
+            Err(AccountApiError {
+                status: Some(503),
+                message: "The account service is temporarily unavailable.".into(),
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.status, Some(503));
+        assert_eq!(store.pending_inbound_relays().unwrap().len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
