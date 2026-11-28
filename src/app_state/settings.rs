@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::local_data::{self, LocalDataSelection};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 const MAX_PROFILE_IMAGE_BYTES: usize = 1_000_000;
@@ -78,6 +79,162 @@ impl AppState {
 
     pub fn remove_profile_image(&mut self, cx: &mut Context<Self>) {
         self.update_profile_image(None, cx);
+    }
+
+    pub fn toggle_local_chat_history(&mut self, cx: &mut Context<Self>) {
+        self.local_data_selection.chat_history = !self.local_data_selection.chat_history;
+        cx.notify();
+    }
+
+    pub fn toggle_local_attachments(&mut self, cx: &mut Context<Self>) {
+        self.local_data_selection.attachments = !self.local_data_selection.attachments;
+        cx.notify();
+    }
+
+    pub fn toggle_local_credentials(&mut self, cx: &mut Context<Self>) {
+        self.local_data_selection.credentials = !self.local_data_selection.credentials;
+        cx.notify();
+    }
+
+    pub fn toggle_all_local_data(&mut self, cx: &mut Context<Self>) {
+        self.local_data_selection = if self.local_data_selection.is_all() {
+            LocalDataSelection::none()
+        } else {
+            LocalDataSelection::all()
+        };
+        cx.notify();
+    }
+
+    pub fn request_delete_local_data(&mut self, cx: &mut Context<Self>) {
+        if self.local_data_selection.is_empty() {
+            self.set_toast(
+                Some("Select at least one data category to delete.".into()),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.request_confirmation(
+            PendingConfirmation::DeleteLocalData(self.local_data_selection),
+            cx,
+        );
+    }
+
+    pub(super) fn delete_local_data(
+        &mut self,
+        selection: LocalDataSelection,
+        cx: &mut Context<Self>,
+    ) {
+        if selection.is_empty() {
+            return;
+        }
+
+        if selection.chat_history || selection.attachments {
+            // Stop the current store and every clone from writing files back
+            // while the background deletion is running.
+            if let Some(store) = self.local_chat.take() {
+                store.mark_data_deleted();
+            }
+            self.logout(cx);
+        }
+
+        self.image_preview = None;
+        self.image_preview_loading = None;
+        self.audio_player = None;
+        self.audio_playback_id = None;
+        self.audio_loading_attachment_id = None;
+        self.attachment_download_cancel = None;
+        self.attachment_download_progress = None;
+        self.pending_attachments.clear();
+
+        if selection.credentials {
+            self.remember_me = false;
+        }
+
+        self.set_toast(Some("Deleting selected local data…".into()), cx);
+        let background = cx.background_executor().clone();
+        let files = LocalDataSelection {
+            credentials: false,
+            ..selection
+        };
+        cx.spawn(async move |this, cx| {
+            let file_error = background
+                .spawn(async move { local_data::delete_selected(files) })
+                .await
+                .err();
+            let (credential_error, saved_credentials) = if selection.credentials {
+                let task = cx.update(|cx| cx.delete_credentials(local_data::SAVED_CREDENTIAL_URL));
+                match task.await {
+                    Ok(()) => (None, None),
+                    Err(error) => {
+                        let error = error.to_string();
+                        let error = (!is_missing_credentials_error(&error)).then(|| {
+                            format!("Could not delete the saved sign-in password: {error}")
+                        });
+                        (error, None)
+                    }
+                }
+            } else {
+                let task = cx.update(|cx| cx.read_credentials(local_data::SAVED_CREDENTIAL_URL));
+                match task.await {
+                    Ok(Some((username, password))) => match String::from_utf8(password) {
+                        Ok(password) => (None, Some((username, password))),
+                        Err(error) => (
+                            Some(format!(
+                                "Could not restore saved login credentials: {error}"
+                            )),
+                            None,
+                        ),
+                    },
+                    Ok(None) => (None, None),
+                    Err(error) => (
+                        Some(format!(
+                            "Could not restore saved login credentials: {error}"
+                        )),
+                        None,
+                    ),
+                }
+            };
+            this.update(cx, |state, cx| {
+                if !selection.credentials {
+                    if let Some((username, password)) = saved_credentials {
+                        if state.username_input.is_empty() && state.password_input.is_empty() {
+                            state.username_input = username;
+                            state.password_input = password;
+                        }
+                        state.remember_me = true;
+                    } else if credential_error.is_none() {
+                        state.remember_me = false;
+                    }
+                }
+                state.report_local_data_deletion(file_error, credential_error, cx)
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn report_local_data_deletion(
+        &mut self,
+        file_error: Option<String>,
+        credential_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut errors = Vec::new();
+        if let Some(error) = file_error {
+            errors.push(error);
+        }
+        if let Some(error) = credential_error {
+            errors.push(error);
+        }
+        let message = if errors.is_empty() {
+            "Selected local data was deleted from this device.".to_string()
+        } else {
+            format!("Some local data could not be deleted: {}", errors.join(" "))
+        };
+        self.set_toast(Some(message), cx);
+        cx.notify();
     }
 
     fn update_profile_image(&mut self, image: Option<&str>, cx: &mut Context<Self>) {

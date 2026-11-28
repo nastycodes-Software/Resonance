@@ -74,6 +74,10 @@ Windows is currently the only supported platform. Build the installer on Windows
 
 Resonance is distributed by instance administrators rather than through public app stores. Ask your administrator for an installer and a one-time invitation code, then follow the [Getting Started guide](docs/FRIENDS.md).
 
+### Remove local data
+
+Resonance stores its local files under `%LOCALAPPDATA%\Resonance` and its saved sign-in password in Windows Credential Manager. Open **Settings > Data & privacy** to selectively delete chat history, cached attachments, and the saved password at any time. Chat history includes this installation's enrollment keys; deleting them can require approval from another trusted device at the next sign-in. The uninstaller offers the same choices before removing the app: checked categories are deleted, unchecked categories stay on the PC, and a silent uninstall keeps all personal data. If Windows cannot delete selected data, the uninstaller reports that some data may remain. Files you saved or downloaded outside the app are not affected and must be removed separately; your account and data on other devices are not deleted.
+
 ### Build from source
 
 You need a stable Rust toolchain and a reachable Resonance API endpoint.

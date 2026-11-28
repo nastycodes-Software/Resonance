@@ -39,6 +39,7 @@ use crate::{
             HistorySnapshot, IdentityTrustStatus, LocalChatStore, MlsWelcomeRecord,
             PendingGroupMembershipChange, new_id, timestamp,
         },
+        local_data::{self, LocalDataSelection},
         mls::{MLS_MESSAGE_PREFIX, MlsService},
         p2p_transport::PendingIdentityVerification,
         peer_transport::PeerTransport,
@@ -93,7 +94,7 @@ pub enum InputField {
     DevicePairingCode,
 }
 
-const AUTH_CREDENTIAL_URL: &str = "https://resonance.local/account";
+const AUTH_CREDENTIAL_URL: &str = local_data::SAVED_CREDENTIAL_URL;
 const GROUP_RELAY_PREFIX: &str = "resonance-group-v1:";
 const DIRECT_MLS_WELCOME_PREFIX: &str = "resonance-direct-mls-welcome-v1:";
 const GROUP_MEMBERSHIP_PREFIX: &str = "resonance-mls-membership-v1:";
@@ -385,6 +386,7 @@ pub enum PendingConfirmation {
     RemoveFriend(String),
     DeleteConversation(String),
     RevokeDevice(String),
+    DeleteLocalData(LocalDataSelection),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -420,6 +422,7 @@ pub struct AppState {
     pub invite_code_input: String,
     pub password_input: String,
     pub remember_me: bool,
+    pub local_data_selection: LocalDataSelection,
     pub auth_in_progress: bool,
     pub profile_name_input: String,
     pub current_password_input: String,
@@ -507,6 +510,9 @@ impl AppState {
             PendingConfirmation::RevokeDevice(device_id) => {
                 self.revoke_registered_device(&device_id, cx)
             }
+            PendingConfirmation::DeleteLocalData(selection) => {
+                self.delete_local_data(selection, cx)
+            }
         }
         cx.notify();
     }
@@ -586,6 +592,7 @@ impl AppState {
             invite_code_input: String::new(),
             password_input: String::new(),
             remember_me: false,
+            local_data_selection: LocalDataSelection::all(),
             auth_in_progress: false,
             profile_name_input: String::new(),
             current_password_input: String::new(),

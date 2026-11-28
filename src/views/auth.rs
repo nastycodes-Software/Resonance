@@ -185,10 +185,25 @@ fn input_field(
 ) -> impl IntoElement {
     let focus = state.input_focus.clone();
     let active = state.active_input == field && focus.is_focused(window);
-    let displayed_value = if field == InputField::Password {
-        "•".repeat(value.graphemes(true).count())
+    let (displayed_value, selection, wrap) = if field == InputField::Password {
+        (
+            "•".repeat(value.graphemes(true).count()),
+            state.selection_range(),
+            false,
+        )
+    } else if field == InputField::InviteCode {
+        let displayed_value = value
+            .graphemes(true)
+            .map(|grapheme| format!("{grapheme}\u{200B}"))
+            .collect::<String>();
+        let selection = state.selection_range();
+        (
+            displayed_value,
+            selection.start * 2..selection.end * 2,
+            true,
+        )
     } else {
-        value.to_string()
+        (value.to_string(), state.selection_range(), false)
     };
     form_field::wrapper().child(form_field::label(label)).child(
         form_field::input_frame(active)
@@ -197,9 +212,9 @@ fn input_field(
             .child(input_text::render(
                 &displayed_value,
                 placeholder,
-                state.selection_range(),
+                selection,
                 active,
-                false,
+                wrap,
             ))
             .on_mouse_down(
                 MouseButton::Left,

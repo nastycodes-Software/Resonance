@@ -165,18 +165,30 @@ pub fn render(
         }));
 
     if let Some(confirmation) = state.pending_confirmation.as_ref() {
-        let (title, description) = match confirmation {
+        let (title, description): (String, String) = match confirmation {
             PendingConfirmation::RemoveFriend(_) => (
-                "Remove friend",
-                "This removes the contact from your friend list. Existing conversation history stays on this device.",
+                "Remove friend".into(),
+                "This removes the contact from your friend list. Existing conversation history stays on this device.".into(),
             ),
             PendingConfirmation::DeleteConversation(_) => (
-                "Delete conversation",
-                "This permanently removes the conversation and its local messages from this device.",
+                "Delete conversation".into(),
+                "This permanently removes the conversation and its local messages from this device.".into(),
             ),
             PendingConfirmation::RevokeDevice(_) => (
-                "Revoke device",
-                "This device will lose access to future account synchronization.",
+                "Revoke device".into(),
+                "This device will lose access to future account synchronization.".into(),
+            ),
+            PendingConfirmation::DeleteLocalData(selection) => (
+                "Delete local data".into(),
+                format!(
+                    "This permanently deletes {} from this device. It cannot be undone.{} Files you saved outside the app are not affected.",
+                    selection.summary(),
+                    if selection.chat_history {
+                        " This also deletes this installation's enrollment keys; signing in again may require approval from another trusted device."
+                    } else {
+                        ""
+                    }
+                ),
             ),
         };
         shell = shell.child(
