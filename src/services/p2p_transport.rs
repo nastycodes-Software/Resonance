@@ -1087,12 +1087,7 @@ fn receive_chat_message(
             return Err("The sender is not a member of this group.".into());
         }
     }
-    if context
-        .store
-        .messages()?
-        .iter()
-        .any(|message| message.id == envelope.id)
-    {
+    if context.store.get_message(&envelope.id).is_ok() {
         return Ok(());
     }
     let mls_group_id = match group.as_ref() {
