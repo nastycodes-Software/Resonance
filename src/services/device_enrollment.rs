@@ -160,6 +160,9 @@ pub fn encrypt_history(
             MAX_HISTORY_SYNC_BYTES / (1024 * 1024)
         ));
     }
+    let account_public_key = account_public_key.to_ascii_lowercase();
+    let source_device_id = source.id.to_ascii_lowercase();
+    let target_device_id = target_device_id.to_ascii_lowercase();
     let target_public_bytes = decode_hex(target_encryption_key)
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         .ok_or_else(|| "The target device encryption key is invalid.".to_string())?;
@@ -180,14 +183,14 @@ pub fn encrypt_history(
     let nonce_hex = encode_hex(&nonce);
     let mut package = EncryptedHistoryPackage {
         sync_id,
-        source_device_id: source.id.clone(),
-        target_device_id: target_device_id.to_string(),
+        source_device_id,
+        target_device_id,
         ephemeral_public_key,
         nonce: nonce_hex,
         ciphertext: String::new(),
         signature: String::new(),
     };
-    let aad = history_aad(account_public_key, &package);
+    let aad = history_aad(&account_public_key, &package);
     let key = derive_history_key(shared_secret.as_bytes(), &package)?;
     let mut ciphertext = plaintext.to_vec();
     let key = LessSafeKey::new(
@@ -201,7 +204,7 @@ pub fn encrypt_history(
     )
     .map_err(|_| "Could not encrypt device history.".to_string())?;
     package.ciphertext = encode_hex(&ciphertext);
-    let signature_data = history_signature_data(account_public_key, &package);
+    let signature_data = history_signature_data(&account_public_key, &package);
     package.signature = sign_device_data(source, &signature_data)?;
     Ok(package)
 }
@@ -212,13 +215,13 @@ pub fn decrypt_history(
     source_signing_key: &str,
     package: &EncryptedHistoryPackage,
 ) -> Result<Vec<u8>, String> {
-    if package.target_device_id != target.id {
+    if !package.target_device_id.eq_ignore_ascii_case(&target.id) {
         return Err("The history package is addressed to another device.".into());
     }
     if package.ciphertext.len() > MAX_HISTORY_SYNC_BYTES.saturating_mul(2) + 32 {
         return Err("The encrypted history package exceeds the supported size limit.".into());
     }
-    let signature_data = history_signature_data(account_public_key, package);
+    let signature_data = history_signature_data(&account_public_key.to_ascii_lowercase(), package);
     if !verify_signature(source_signing_key, &signature_data, &package.signature) {
         return Err("The history package signature is invalid.".into());
     }
@@ -248,7 +251,7 @@ pub fn decrypt_history(
         .open_in_place(
             Nonce::try_assume_unique_for_key(&nonce_bytes)
                 .map_err(|_| "The history package nonce is invalid.".to_string())?,
-            Aad::from(history_aad(account_public_key, package).as_slice()),
+            Aad::from(history_aad(&account_public_key.to_ascii_lowercase(), package).as_slice()),
             &mut plaintext,
         )
         .map_err(|_| "The encrypted history package could not be authenticated.".to_string())?;
@@ -382,6 +385,37 @@ mod tests {
         let mut tampered = package;
         tampered.target_device_id = wrong_target.id;
         assert!(decrypt_history(&"ab".repeat(32), &target, &source_signing, &tampered).is_err());
+    }
+
+    #[test]
+    fn history_package_uses_the_api_canonical_lowercase_identifiers() {
+        let mut source = device();
+        source.id = source.id.to_ascii_uppercase();
+        let mut target = device();
+        target.id = "fedcba9876543210fedcba9876543210".to_ascii_uppercase();
+        let (source_signing, _) = device_public_keys(&source).unwrap();
+        let (_, target_encryption) = device_public_keys(&target).unwrap();
+        let package = encrypt_history(
+            &"ab".repeat(32).to_ascii_uppercase(),
+            &source,
+            &target.id,
+            &target_encryption,
+            b"history",
+        )
+        .unwrap();
+
+        assert_eq!(package.source_device_id, source.id.to_ascii_lowercase());
+        assert_eq!(package.target_device_id, target.id.to_ascii_lowercase());
+        assert_eq!(
+            decrypt_history(
+                &"ab".repeat(32).to_ascii_uppercase(),
+                &target,
+                &source_signing,
+                &package,
+            )
+            .unwrap(),
+            b"history"
+        );
     }
 
     #[test]
