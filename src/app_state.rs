@@ -1061,11 +1061,17 @@ impl AppState {
                 .as_ref()
                 .ok_or_else(|| "Local chat storage is unavailable.".to_string())?;
             let source = store.device_identity()?;
+            let api = api
+                .register_device(&token, &source, &identity.user.id, identity.private_key())
+                .map_err(|error| error.message)?;
             let target = self
                 .registered_devices
                 .iter()
                 .find(|device| device.device_id == target_device_id)
                 .ok_or_else(|| "The target device is no longer registered.".to_string())?;
+            if target.device_id.eq_ignore_ascii_case(&source.id) {
+                return Err("Choose a different device to send history to.".into());
+            }
             let encryption_key = target
                 .encryption_public_key
                 .as_deref()
@@ -1083,13 +1089,19 @@ impl AppState {
             )?;
             api.send_history_package(&token, &package)
                 .map_err(|error| error.message)?;
-            Ok::<String, String>(format!(
-                "Encrypted history package sent to {}. Attachments unavailable locally are reported during import.",
-                target.device_name
+            Ok::<(String, AccountApiClient), String>((
+                format!(
+                    "Encrypted history package sent to {}. Attachments unavailable locally are reported during import.",
+                    target.device_name
+                ),
+                api,
             ))
         })();
         match result {
-            Ok(message) => self.set_toast(Some(message), cx),
+            Ok((message, api)) => {
+                self.account_api = Some(api);
+                self.set_toast(Some(message), cx);
+            }
             Err(error) => self.set_toast(Some(error), cx),
         }
         cx.notify();

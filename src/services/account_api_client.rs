@@ -1839,9 +1839,14 @@ mod tests {
             enrollment_nonce: "4".repeat(64),
             name: "Test device".into(),
         };
+        let stale_device = DeviceIdentity {
+            id: "9".repeat(32),
+            secret: "8".repeat(64),
+            ..device.clone()
+        };
         let server = thread::spawn(move || {
             let mut requests = Vec::new();
-            for index in 0..2 {
+            for index in 0..3 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut request_line = String::new();
@@ -1863,7 +1868,7 @@ mod tests {
                 }
                 let mut body = vec![0; content_length];
                 reader.read_exact(&mut body).unwrap();
-                let response_body = if index == 0 {
+                let response_body = if index == 1 {
                     "{\"device_id\":\"11111111111111111111111111111111\"}"
                 } else {
                     "[]"
@@ -1884,8 +1889,15 @@ mod tests {
                 .unwrap();
         let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let public_key = encode_hex(signer.public_key().as_ref());
-        let client = AccountApiClient::new(&format!("http://{address}")).unwrap();
-        assert!(client.pending_relay_messages("session-token").is_err());
+        let client = AccountApiClient::new(&format!("http://{address}"))
+            .unwrap()
+            .with_device_identity(&stale_device);
+        assert!(
+            client
+                .pending_relay_messages("session-token")
+                .unwrap()
+                .is_empty()
+        );
         let registered = client
             .register_device("session-token", &device, &public_key, pkcs8.as_ref())
             .unwrap();
@@ -1896,7 +1908,7 @@ mod tests {
                 .is_empty()
         );
         let requests = server.join().unwrap();
-        let registration: serde_json::Value = serde_json::from_slice(&requests[0].2).unwrap();
+        let registration: serde_json::Value = serde_json::from_slice(&requests[1].2).unwrap();
         let (signing_public_key, encryption_public_key) =
             crate::services::device_enrollment::device_public_keys(&device).unwrap();
         let signed = [
@@ -1921,15 +1933,11 @@ mod tests {
         )
         .verify(&signed, &signature)
         .unwrap();
-        assert!(requests[0].0.contains("route=%2Fv1%2Fdevices%2Fregister"));
-        assert!(
-            !requests[0]
-                .1
-                .to_ascii_lowercase()
-                .contains("x-resonance-device-id")
-        );
-        assert!(requests[1].0.contains("route=%2Fv1%2Fmessages"));
-        let delivery_headers = requests[1].1.to_ascii_lowercase();
+        assert!(requests[1].0.contains("route=%2Fv1%2Fdevices%2Fregister"));
+        let stale_headers = requests[0].1.to_ascii_lowercase();
+        assert!(stale_headers.contains(&format!("x-resonance-device-id: {}", stale_device.id)));
+        assert!(requests[2].0.contains("route=%2Fv1%2Fmessages"));
+        let delivery_headers = requests[2].1.to_ascii_lowercase();
         assert!(delivery_headers.contains(&format!("x-resonance-device-id: {}", device.id)));
         assert!(
             delivery_headers.contains(&format!("x-resonance-device-secret: {}", device.secret))
